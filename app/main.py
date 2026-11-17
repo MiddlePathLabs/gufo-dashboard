@@ -240,6 +240,7 @@ def create_app(settings: Settings | None = None) -> ASGIApp:
             capture_content=settings.capture_content,
             content_max_bytes=settings.content_max_bytes,
             projection_model_suffix=settings.projection_model_suffix,
+            force_plain_projection_off=settings.projection_port is not None,
         )
         app.state.ctx = AppContext(
             settings,
@@ -328,7 +329,10 @@ def main() -> None:
             uvicorn.Config(config.app, port=settings.projection_port, **options).bind_socket()
         )
         log.info(
-            "projection port %d: chat completions default to projection", settings.projection_port
+            "projection port %d: chat completions default to projection; port %d forwards them "
+            'with "projection": false',
+            settings.projection_port,
+            settings.dashboard_port,
         )
     uvicorn.Server(config).run(sockets=sockets)
 

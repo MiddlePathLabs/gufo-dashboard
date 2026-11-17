@@ -132,12 +132,17 @@ cannot add the field themselves:
 
 ```text
 http://localhost:8082/v1    # projected
-http://localhost:8081/v1    # unchanged
+http://localhost:8081/v1    # unsteered
 ```
 
 On that port the dashboard adds `"projection": true` to `/v1/chat/completions`
 requests that leave the field out or null; an explicit `"projection": false`
-still opts out. Both ports share one Gufo server and one loaded model, and both
+still opts out. While `PROJECTION_PORT` is set, the main port adds
+`"projection": false` to such requests instead, so a Gufo started with
+`--projection-default-on` cannot steer them and the two ports stay a clean A/B;
+an explicit `"projection": true` on the main port is still honored. Without
+`PROJECTION_PORT` the main port forwards bodies untouched. Both ports share one
+Gufo server and one loaded model, and both
 are recorded. Gufo reads the field only on Chat Completions, so the projection
 port answers Responses, Messages, Completions and `/completion` requests with
 `400 projection_unsupported_endpoint` instead of running them unsteered, and

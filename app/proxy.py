@@ -196,6 +196,7 @@ class Proxy:
         capture_content: bool = False,
         content_max_bytes: int = 64 * 1024,
         projection_model_suffix: str = "",
+        force_plain_projection_off: bool = False,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.client = client
@@ -206,6 +207,7 @@ class Proxy:
         self.capture_content = capture_content
         self.content_max_bytes = content_max_bytes
         self.model_suffix = projection_model_suffix
+        self.force_plain_projection_off = force_plain_projection_off
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         request = Request(scope, receive)
@@ -244,6 +246,9 @@ class Proxy:
                     kind,
                     body,
                     default_projection=projection_port,
+                    # Keep the plain port unsteered even under a Gufo started
+                    # with --projection-default-on: pin the field to false.
+                    force_projection_off=self.force_plain_projection_off and not projection_port,
                     model_suffix=self.model_suffix if projection_port else "",
                 )
             except Exception as exc:
