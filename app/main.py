@@ -138,7 +138,7 @@ class Dispatcher:
         async def send_wrapper(message: Message) -> None:
             if message["type"] == "http.response.start":
                 status["code"] = message["status"]
-                if path in ("/static/app.js", "/static/app.css"):
+                if path in ("/static/app.js", "/static/app.css", "/static/observability.js"):
                     message["headers"] = [
                         (key, value)
                         for key, value in message.get("headers", [])

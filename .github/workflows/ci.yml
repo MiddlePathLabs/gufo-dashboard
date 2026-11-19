@@ -31,6 +31,9 @@ jobs:
           git diff --exit-code -- requirements.txt
       - name: Test
         run: uv run --locked pytest
+      - name: Test dashboard charts
+        if: matrix.python-version == '3.12'
+        run: node --test tests/test_dashboard_charts.cjs
       - name: Audit runtime dependencies
         if: matrix.python-version == '3.12'
         run: uv run --locked pip-audit -r requirements.txt --no-deps --disable-pip

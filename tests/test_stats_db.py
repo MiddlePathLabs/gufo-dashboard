@@ -232,6 +232,10 @@ def test_rollup_survives_pruning(conn: sqlite3.Connection) -> None:
     ts = stats.timeseries(conn, "all", MODEL, NOW)
     assert ts["source"] == "rollup" and ts["bucket_ms"] == 86_400_000
     assert sum(ts["requests"]) == 3
+    assert ts["retained_from_ms"] == NOW - 5000
+    zoom = stats.timeseries(conn, "all", MODEL, NOW, window=(NOW - 200_000, NOW - 10_000))
+    assert zoom["source"] == "raw" and sum(zoom["requests"]) == 0
+    assert zoom["window_end_ms"] < zoom["retained_from_ms"]
 
 
 def test_timeseries_auto_buckets(conn: sqlite3.Connection) -> None:
@@ -240,6 +244,129 @@ def test_timeseries_auto_buckets(conn: sqlite3.Connection) -> None:
         ts = stats.timeseries(conn, rng, MODEL, NOW)
         assert 30 <= len(ts["t"]) <= 125, (rng, len(ts["t"]))
         assert sum(ts["requests"]) == 1
+
+
+def test_observability_window_percentiles_and_coverage(dash: Dash) -> None:
+    start = NOW - 10_000
+    end = NOW
+    with db.connect(dash.db_path) as writer:
+        insert(
+            writer,
+            rec_from("chat_nonstream", completed=start - 1, http_status=500),
+            rec_from(
+                "chat_nonstream",
+                completed=start,
+                completion_tokens=0,
+                ttft_ms=0,
+                completion_tokens_per_second=None,
+                cache_hit=False,
+                draft_tokens=4,
+                draft_tokens_accepted=0,
+                queue_ms=0,
+            ),
+            rec_from(
+                "chat_nonstream",
+                completed=start + 2000,
+                http_status=500,
+                is_streaming=True,
+                completion_tokens=None,
+                ttft_ms=10,
+                completion_tokens_per_second=20,
+            ),
+            rec_from(
+                "chat_nonstream",
+                completed=start + 2001,
+                completion_tokens=3,
+                ttft_ms=30,
+                completion_tokens_per_second=60,
+            ),
+            rec_from(
+                "chat_nonstream",
+                completed=start + 4000,
+                completion_tokens=None,
+                ttft_ms=None,
+                completion_tokens_per_second=None,
+                cache_hit=None,
+            ),
+            rec_from("chat_nonstream", completed=end, http_status=500),
+        )
+        for ts in (start - 1, start, end):
+            db.insert_event(writer, ts, "gufo_up", MODEL, None)
+        writer.commit()
+
+    params = {"start_ms": start, "end_ms": end, "model": MODEL}
+    with dash.client() as client:
+        response = client.get(
+            "/api/timeseries", params={**params, "range": "all", "bucket": "1000"}
+        )
+        assert response.status_code == 200
+        series = response.json()
+        assert series["source"] == "raw"
+        assert series["window_start_ms"] == start and series["window_end_ms"] == end
+        assert series["requests"][:6] == [1, 0, 2, 0, 1, 0]
+        assert series["generated_tokens"][:6] == [0, 0, 3, 0, 0, 0]
+        assert series["generated_n"][:6] == [1, 0, 1, 0, 0, 0]
+        assert series["errors"][2] == 1 and series["error_rate"][2] == 0.5
+        model = series["per_model"][MODEL]
+        assert model["ttft_p50_ms"][:5] == [0, None, 20, None, None]
+        assert model["ttft_p95_ms"][2] == 29 and model["ttft_n"][2] == 2
+        assert [model[f"decode_tps_p{p}"][2] for p in (10, 50, 90)] == [24, 40, 56]
+        assert model["decode_n"][2] == 2
+        assert (
+            model["draft_acceptance"][0] == model["cache_hit_rate"][0] == model["queue_ms"][0] == 0
+        )
+
+        first = client.get("/api/activity", params={**params, "limit": 2}).json()
+        second = client.get(
+            "/api/activity", params={**params, "before": first["items"][-1]["cursor"]}
+        ).json()
+        assert first["has_more"] and not second["has_more"]
+        assert [
+            r.get("completed_at_ms", r.get("ts")) for r in first["items"] + second["items"]
+        ] == [
+            start + 4000,
+            start + 2001,
+            start + 2000,
+            start,
+            start,
+        ]
+        errors = client.get("/api/activity", params={**params, "filter": "errors"}).json()["items"]
+        assert [r["completed_at_ms"] for r in errors if r["type"] == "request"] == [start + 2000]
+        contributing_errors = client.get(
+            "/api/activity", params={**params, "filter": "streaming", "contributor": "errors"}
+        ).json()["items"]
+        assert [r["completed_at_ms"] for r in contributing_errors] == [start + 2000]
+        error_id = contributing_errors[0]["id"]
+        assert (
+            client.get(
+                "/api/activity", params={**params, "filter": "vision", "request_id": error_id}
+            ).json()["items"]
+            == []
+        )
+        assert (
+            client.get(
+                "/api/activity", params={**params, "filter": "streaming", "request_id": error_id}
+            ).json()["items"]
+            == contributing_errors
+        )
+        ttft_tail = client.get(
+            "/api/activity", params={**params, "contributor": "ttft_p95_ms", "ttft_over_ms": 10}
+        ).json()["items"]
+        assert [r["completed_at_ms"] for r in ttft_tail] == [start + 2001]
+        assert (
+            client.get(
+                "/api/activity",
+                params={**params, "series_model": OTHER, "contributor": "ttft_p50_ms"},
+            ).json()["items"]
+            == []
+        )
+        assert client.get("/api/activity", params={"contributor": "unknown"}).status_code == 422
+        points = client.get("/api/diagnostic-requests", params={**params, "limit": 2}).json()
+        assert points["total"] == 4
+        assert [point["completed_at_ms"] for point in points["items"]] == [start, start + 4000]
+        assert "extra_metrics" not in points["items"][0]
+        assert client.get("/api/activity", params={"start_ms": start}).status_code == 422
+        assert client.get("/api/timeseries", params={**params, "end_ms": start}).status_code == 422
 
 
 # --------------------------------------------------------------------------- #

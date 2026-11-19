@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Gufo Dashboard</title>
 <link rel="icon" id="favicon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='9' width='3' height='6' fill='%236aa9ff'/%3E%3Crect x='6.5' y='5' width='3' height='10' fill='%236aa9ff'/%3E%3Crect x='12' y='1' width='3' height='14' fill='%236aa9ff'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/app.css">
+<link rel="stylesheet" href="/static/app.css?v=20261118-chart-focus">
 <script>try { document.documentElement.dataset.theme = localStorage.getItem("gd.theme") === "light" ? "light" : "dark"; } catch { document.documentElement.dataset.theme = "dark"; }</script>
 </head>
 <body>
@@ -126,39 +126,112 @@
     <div class="card" data-card="ttft"><div class="label">TTFT p50</div><div class="value num" id="c-ttft">—</div><div class="sub" id="c-ttft-sub">&nbsp;</div></div>
     <div class="card" data-card="decode" title="Weighted decode: 1000 × summed generated tokens / summed decode milliseconds."><div class="label">Weighted decode</div><div class="value num" id="c-decode">—</div><div class="sub" id="c-decode-sub">&nbsp;</div></div>
   </section>
-  <div id="model-hint" class="model-hint" hidden><span>Select a model to see throughput, first-token latency, cache hits, and draft acceptance.</span><button id="choose-model" class="btn" type="button">Choose a model</button></div>
-  <div class="section-heading"><h2>Volume &amp; efficiency</h2><span class="muted">Selected range</span></div>
-  <section class="cards secondary-cards" aria-label="Volume and efficiency">
+  <div id="model-hint" class="model-hint" hidden><span>Select a model to see its summary performance and efficiency metrics.</span><button id="choose-model" class="btn" type="button">Choose a model</button></div>
+  <div class="section-heading"><h2>Volume</h2><span class="muted">Selected range</span></div>
+  <section class="cards secondary-cards" aria-label="Request and token volume">
     <div class="card" data-card="requests"><div class="label">Requests</div><div class="value num" id="c-requests">—</div><div class="sub" id="c-requests-sub">&nbsp;</div></div>
     <div class="card" data-card="gen"><div class="label">Generated tokens</div><div class="value num" id="c-gen">—</div><div class="sub" id="c-gen-sub">&nbsp;</div></div>
     <div class="card" data-card="prompt"><div class="label">Prompt tokens</div><div class="value num" id="c-prompt">—</div><div class="sub" id="c-prompt-sub">&nbsp;</div></div>
-    <div class="card" data-card="cache"><div class="label">Cache hit</div><div class="value num" id="c-cache">—</div><div class="sub" id="c-cache-sub">&nbsp;</div></div>
-    <div class="card" data-card="draft"><div class="label">Draft acceptance</div><div class="value num" id="c-draft">—</div><div class="sub" id="c-draft-sub">&nbsp;</div></div>
-    <div class="card" data-card="prefill" title="Weighted prefill: 1000 × summed prefilled tokens / summed prefill milliseconds."><div class="label">Weighted prefill</div><div class="value num" id="c-prefill">—</div><div class="sub" id="c-prefill-sub">&nbsp;</div></div>
   </section>
 
-  <section class="row-charts">
-    <div class="panel">
+  <section class="row-charts" aria-label="Request telemetry">
+    <div class="panel telemetry-panel">
       <div class="panel-head">
-        <h2>Requests &amp; generated tokens</h2>
-        <span class="legend"><i class="sw sw-bar"></i>requests <i class="sw sw-line"></i>generated tokens</span>
-      </div>
-      <div class="chart-box"><canvas id="chart-primary" aria-label="Requests and generated tokens over time" role="img"></canvas></div>
-    </div>
-    <div class="panel">
-      <div class="panel-head">
-        <div class="tabs" id="chart-tabs" role="tablist">
-          <button type="button" role="tab" data-metric="decode_tps">Decode tok/s</button>
-          <button type="button" role="tab" data-metric="prefill_tps">Prefill tok/s</button>
-          <button type="button" role="tab" data-metric="ttft_p50_ms">TTFT</button>
-          <button type="button" role="tab" data-metric="draft_acceptance">Draft acc.</button>
-          <button type="button" role="tab" data-metric="cache_hit_rate">Cache hit</button>
+        <h2>Request telemetry</h2>
+        <div class="chart-controls">
+          <label class="select" id="chart-interval-control" hidden><span>Interval</span>
+            <select id="chart-interval">
+              <option value="1800000">30 min</option>
+              <option value="900000">15 min</option>
+            </select>
+          </label>
+          <span class="muted" id="chart-interval-caption"></span>
+          <div class="seg small" id="chart-mode" role="group" aria-label="Chart mode">
+            <button type="button" data-mode="simple">Simple</button>
+            <button type="button" data-mode="advanced">Advanced</button>
+          </div>
         </div>
-        <span class="legend" id="secondary-legend"></span>
       </div>
-      <div class="chart-box"><canvas id="chart-secondary" aria-label="Per-model metric over time" role="img"></canvas></div>
+      <div class="telemetry-tools">
+        <span class="muted" id="chart-instructions">Drag to zoom, or click a mark to view its requests. Use arrow keys to inspect intervals and Enter to zoom.</span>
+        <label class="check"><input id="chart-compact" type="checkbox"> Compact charts</label>
+        <details class="range-picker">
+          <summary>Set time range</summary>
+          <form id="chart-range-form">
+            <label>From <input id="chart-from" type="datetime-local" step="1" required></label>
+            <label>To <input id="chart-to" type="datetime-local" step="1" required></label>
+            <button class="btn" type="submit">Apply range</button>
+          </form>
+        </details>
+      </div>
+      <div id="chart-window" class="chart-window" hidden>
+        <span id="chart-window-text" role="status"></span><div class="chart-panel-actions"><button class="btn" id="chart-activity" type="button">View Activity</button><button class="btn" id="chart-reset" type="button">Reset zoom</button></div>
+      </div>
+      <p id="chart-source" class="chart-source muted" hidden></p>
+      <div id="explorer-controls" class="explorer-controls" hidden>
+        <label class="select"><span>Preset</span><select id="metric-preset">
+          <option value="performance">Performance</option><option value="speculation">Speculation</option>
+          <option value="cache">Cache</option><option value="memory">Memory / KV</option>
+          <option value="errors">Errors</option><option value="custom">Custom</option>
+        </select></label>
+        <details class="metric-picker"><summary>Choose metrics</summary><fieldset id="metric-options"><legend class="sr">Time-series metrics</legend></fieldset></details>
+        <label class="check"><input id="request-points" type="checkbox"> Individual requests</label>
+        <span class="muted" id="point-coverage" role="status" hidden></span>
+      </div>
+      <div class="time-panels" id="time-panels"></div>
+      <p class="sr" role="status" id="chart-announcement"></p>
     </div>
-    <div class="panel insights">
+    <details class="panel chart-disclosure" id="request-diagnostics" hidden>
+      <summary>Request diagnostics</summary>
+      <div class="diagnostic-controls">
+        <label class="select"><span>Scatter plot</span><select id="scatter-metric">
+          <option value="decode">Decode vs. context used</option><option value="draft">Draft acceptance vs. context used</option>
+          <option value="ttft">TTFT vs. prompt length</option><option value="cache">TTFT by cache state</option>
+        </select></label>
+        <label class="select"><span>Group by</span><select id="diagnostic-group">
+          <option value="none">None</option><option value="model">Model</option><option value="projection">Projection</option><option value="cache">Cache state</option>
+          <option value="draft">Draft activity</option><option value="context">Context used</option>
+        </select></label>
+        <label class="select" id="scatter-group-control" hidden><span>Show group</span><select id="scatter-group"></select></label>
+        <label class="check" id="scatter-trend-control" hidden><input id="scatter-trend" type="checkbox"> Median trend</label>
+        <button id="scatter-focus" class="btn" type="button" aria-pressed="false">Focus</button>
+        <button id="scatter-reset" class="btn" type="button" hidden>Reset scatter zoom</button>
+      </div>
+      <p id="diagnostic-coverage" class="chart-source muted" role="status"></p>
+      <div id="scatter-panel"></div>
+      <div class="diagnostic-controls">
+        <label class="select"><span>Inspect request</span><select id="scatter-request"></select></label>
+        <button id="scatter-open" class="btn" type="button">Open details</button>
+      </div>
+      <div class="diagnostic-comparison">
+        <h3>Group comparison</h3>
+        <p class="muted">Medians use the request sample. Model mix, workload, and TTFT source can affect comparisons.</p>
+        <div id="group-comparison" class="comparison-scroll"></div>
+      </div>
+    </details>
+    <details class="panel chart-disclosure" id="heatmap-diagnostic" hidden>
+      <summary>Performance heatmap</summary>
+      <div class="perf" id="perf">
+        <div class="perf-grid" id="perf-grid" role="img" aria-label="Decode, prefill, median time to first token, draft acceptance, and cache hit rate per interval" aria-describedby="perf-summary"></div>
+        <div class="perf-foot">
+          <div class="legend perf-models" id="perf-models"></div>
+          <div class="legend perf-legend">
+            <span class="legend-key"><i class="sw perf-ramp"></i>Low → high</span>
+            <span class="legend-key"><i class="sw" data-cell="missing"></i>No metric</span>
+            <span class="legend-key"><i class="sw" data-cell="idle"></i>Idle</span>
+          </div>
+        </div>
+        <div class="perf-tip" id="perf-tip" hidden></div>
+        <span class="sr" id="perf-summary"></span>
+      </div>
+    </details>
+    <details class="panel chart-disclosure insights">
+      <summary>Efficiency and Gufo counters</summary>
+      <section class="cards secondary-cards" aria-label="Efficiency metrics">
+        <div class="card" data-card="cache"><div class="label">Cache hit</div><div class="value num" id="c-cache">—</div><div class="sub" id="c-cache-sub">&nbsp;</div></div>
+        <div class="card" data-card="draft"><div class="label">Draft acceptance</div><div class="value num" id="c-draft">—</div><div class="sub" id="c-draft-sub">&nbsp;</div></div>
+        <div class="card" data-card="prefill" title="Weighted prefill: 1000 × summed prefilled tokens / summed prefill milliseconds."><div class="label">Weighted prefill</div><div class="value num" id="c-prefill">—</div><div class="sub" id="c-prefill-sub">&nbsp;</div></div>
+      </section>
       <div class="panel-head">
         <div class="tabs" id="insight-tabs" role="tablist">
           <button type="button" role="tab" data-tab="spec">Speculative</button>
@@ -168,7 +241,7 @@
         </div>
       </div>
       <div class="insight-body" id="insight-body"></div>
-    </div>
+    </details>
   </section>
 
   <section class="split" aria-label="Recent activity and request details">
@@ -185,6 +258,7 @@
           <button type="button" data-filter="projection" hidden>Projection</button>
         </div>
       </div>
+      <div class="chart-window" id="feed-window" hidden><span id="feed-window-text"></span><button class="btn" id="feed-reset-zoom" type="button">Clear time filter</button></div>
       <div class="feed-head">
         <span>time</span><span id="feed-endpoint-label">endpoint</span><span class="r">tokens</span><span class="r">decode/s</span><span class="r">duration</span><span class="sr">status</span>
       </div>
@@ -222,6 +296,7 @@
 </dialog>
 
 <script src="/static/vendor/chart.umd.min.js"></script>
-<script src="/static/app.js?v=20261107-context-profiles"></script>
+<script src="/static/observability.js?v=20261118-chart-focus"></script>
+<script src="/static/app.js?v=20261118-chart-focus"></script>
 </body>
 </html>

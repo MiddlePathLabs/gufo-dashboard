@@ -16,8 +16,9 @@ Interactive OpenAPI pages are disabled.
 | POST | `/api/context-profile` | Body `{"context_tokens":65536}`; restart Gufo at one of the sizes the controller advertises in `profiles` |
 | GET | `/api/models` | `models` array and `current` model |
 | GET | `/api/summary` | `range`, `model`; counts and per-model metrics |
-| GET | `/api/timeseries` | `range`, `model`, `bucket`; timestamps, totals, and per-model series |
-| GET | `/api/activity` | `limit`, `before` or `after`, `model`, `filter`; merged request/event feed |
+| GET | `/api/timeseries` | `range`, `model`, `bucket`, optional time bounds, totals and per-model series |
+| GET | `/api/activity` | `limit`, `before` or `after`, `model`, `filter`, optional time bounds and chart drilldown parameters |
+| GET | `/api/diagnostic-requests` | Required time bounds, optional `model` and `limit` (2–2,000, default 1,500), sampled request metadata |
 | GET | `/api/requests/{id}` | Stored request metadata; `404` if missing, pruned, or cleared |
 | GET | `/api/requests/{id}/content` | On-demand text, status, truncation flags; `Cache-Control: no-store` |
 | DELETE | `/api/requests/{id}/content` | Delete captured text while preserving request statistics |
@@ -33,7 +34,10 @@ Interactive OpenAPI pages are disabled.
 - `model`: optional exact identifier, up to 128 characters. Omitting it gives
   counts across models and separate performance metrics for each model.
 - `bucket`: `auto` (default) or an integer number of milliseconds, at least 1000
-  and at most 12 digits. Automatic bucketing targets at most about 120 buckets.
+  and at most 12 digits. Automatic bucketing targets about 120 buckets.
+- `start_ms` and `end_ms` define a half-open window. Supply both or omit both.
+  With explicit bounds, the time series uses retained requests in that window.
+  Activity applies the same bounds to requests and lifecycle events, including during pagination.
 - `limit`: 1–500; default 100 for activity and 50 for events.
 - `filter`: `all`, `errors`, `vision`, `streaming`, `cancelled`, `content`, or
   `partial`. `content` selects requests with retained question or answer text;
@@ -51,6 +55,23 @@ For `range=all`, rollups preserve counts, totals, and weighted metrics after
 retention. Percentiles and detailed breakdowns depend on retained request rows.
 Timeseries may fall back to daily rollups; inspect `source` and `bucket_ms` rather
 than assuming the requested bucket was used.
+
+Time-series arrays align with the bucket starts in `t`. The actual query bounds
+are `window_start_ms` and `window_end_ms`. When older rollups exist,
+`retained_from_ms` marks where raw history resumes. Retained request series include
+decode p10, p50 and p90, and TTFT p50 and p95, calculated per model from the
+individual measurements in each bucket. Coverage arrays such as `generated_n`,
+`decode_n` and `ttft_n` count reporting requests. A token total of zero with
+requests present and coverage of zero means no token counts were reported.
+Daily rollups lack per-request distributions and token coverage.
+The dashboard draws TTFT p95 from 20 or more samples and the decode p10–p90
+band from 10 or more samples per model and interval. The API continues to
+return interpolated estimates alongside their counts.
+
+Diagnostic requests return `total` for the full retained window and `items`
+for the plotted requests. Above the limit, the results are spaced by completion
+order across the window, including its first and last retained requests. Each
+item has a request ID for opening details. This endpoint returns metrics only.
 
 ## Examples
 
@@ -80,6 +101,13 @@ when a newer-page backlog exceeds the limit, the oldest unseen items are returne
 first so repeated polling can drain the backlog without skipping entries.
 Advance to the newest cursor in each returned page and repeat while `has_more`
 is true. Empty pages do not advance the cursor.
+
+Chart drilldowns use `contributor` for the requests that supply a metric,
+`series_model` for a specific plotted model, `request_id` for a selected request,
+and `ttft_over_ms` for values above the visible TTFT range. These constraints
+combine with the current time window, model and Activity filter. Drilldowns
+return request rows only. For error rate, the drilldown shows the errors
+that make up the numerator.
 
 Providing both `before` and `after` returns `400`. Query validation errors return
 `422`. Missing request details return `404`. Upstream failures belong to the

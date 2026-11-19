@@ -25,6 +25,7 @@ router = APIRouter(prefix="/api")
 ClearBody = Annotated[Any, Body()]
 RangeQ = Query("24h", pattern="^(1h|24h|7d|30d|all)$")
 ModelQ = Query(None, max_length=128)
+WindowTimestamp = Annotated[int | None, Query(ge=0, le=253_402_300_799_999)]
 
 
 def _ctx(request: Request) -> AppContext:
@@ -43,6 +44,14 @@ def _read(request: Request) -> Iterator[sqlite3.Connection]:
 
 def _model(model: str | None) -> str | None:
     return model or None
+
+
+def _window(start_ms: int | None, end_ms: int | None) -> tuple[int, int] | None:
+    if start_ms is None and end_ms is None:
+        return None
+    if start_ms is None or end_ms is None or end_ms <= start_ms:
+        raise HTTPException(422, "provide start_ms and end_ms with start_ms < end_ms")
+    return start_ms, end_ms
 
 
 @router.get("/health")
@@ -217,11 +226,28 @@ def timeseries(
     range: str = RangeQ,
     bucket: str = Query("auto", pattern=r"^(auto|[0-9]{4,12})$"),
     model: str | None = ModelQ,
+    start_ms: WindowTimestamp = None,
+    end_ms: WindowTimestamp = None,
 ) -> dict[str, Any]:
     if bucket != "auto" and int(bucket) < 1000:
         raise HTTPException(422, "bucket must be at least 1000 milliseconds")
     with _read(request) as conn:
-        return stats.timeseries(conn, range, _model(model), now_ms(), bucket)
+        return stats.timeseries(
+            conn, range, _model(model), now_ms(), bucket, window=_window(start_ms, end_ms)
+        )
+
+
+@router.get("/diagnostic-requests")
+def diagnostic_requests(
+    request: Request,
+    start_ms: int = Query(ge=0, le=253_402_300_799_999),
+    end_ms: int = Query(ge=0, le=253_402_300_799_999),
+    model: str | None = ModelQ,
+    limit: int = Query(1500, ge=2, le=2000),
+) -> dict[str, Any]:
+    _window(start_ms, end_ms)
+    with _read(request) as conn:
+        return stats.diagnostic_requests(conn, start_ms, end_ms, _model(model), limit)
 
 
 @router.get("/activity")
@@ -231,12 +257,20 @@ def activity(
     before: str | None = Query(None, pattern=r"^\d+:(request|event):\d+$"),
     after: str | None = Query(None, pattern=r"^\d+:(request|event):\d+$"),
     model: str | None = ModelQ,
+    start_ms: WindowTimestamp = None,
+    end_ms: WindowTimestamp = None,
+    contributor: str | None = Query(None, max_length=64),
+    series_model: str | None = Query(None, max_length=128),
+    request_id: int | None = Query(None, ge=1, le=2**63 - 1),
+    ttft_over_ms: float | None = Query(None, ge=0, allow_inf_nan=False),
     filter: str = Query(
         "all", pattern="^(all|errors|vision|streaming|projection|cancelled|content|partial)$"
     ),
 ) -> dict[str, Any]:
     if before and after:
         raise HTTPException(400, "use either before or after")
+    if contributor is not None and contributor not in stats.ACTIVITY_CONTRIBUTORS:
+        raise HTTPException(422, "unknown chart contributor metric")
     with _read(request) as conn:
         return stats.activity(
             conn,
@@ -246,6 +280,11 @@ def activity(
             model=_model(model),
             filter_=filter,
             content_cutoff_ms=now_ms() - _ctx(request).settings.content_retention_days * 86_400_000,
+            window=_window(start_ms, end_ms),
+            contributor=contributor,
+            series_model=series_model,
+            request_id=request_id,
+            ttft_over_ms=ttft_over_ms,
         )
 
 
