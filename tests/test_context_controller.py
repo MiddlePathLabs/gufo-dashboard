@@ -66,8 +66,9 @@ def test_slow_switch_holds_lock_and_reports_failure(
         thread.join()
 
 
+@pytest.mark.parametrize("yarn_profile", [None, 409600])
 def test_controller_uses_driver_and_advertised_profiles(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, yarn_profile: int | None
 ) -> None:
     state = tmp_path / "context"
     state.write_text("131072\n")
@@ -83,24 +84,27 @@ def test_controller_uses_driver_and_advertised_profiles(
     monkeypatch.setenv("GUFO_TEST_CONTEXT", str(state))
     assert current_context(driver) == 131072
 
-    server, thread = _serve(driver, profiles=(65536, 131072))
+    profiles = (65536, 131072) if yarn_profile is None else (65536, 131072, yarn_profile)
+    server, thread = _serve(driver, profiles=profiles, yarn_profile=yarn_profile)
     try:
         with httpx.Client(base_url=f"http://127.0.0.1:{server.server_port}") as client:
             assert client.get("/state").json() == {
                 "context_tokens": 131072,
-                "profiles": [65536, 131072],
+                "profiles": list(profiles),
+                **({"yarn_profile": yarn_profile} if yarn_profile is not None else {}),
                 "switching": False,
                 "last_error": None,
             }
             assert client.post("/switch", json={"context_tokens": 262144}).status_code == 422
-            result = client.post("/switch", json={"context_tokens": 65536})
+            target = yarn_profile or 65536
+            result = client.post("/switch", json={"context_tokens": target})
             assert result.status_code == 202
-            assert result.json() == {"context_tokens": 65536, "switching": True}
+            assert result.json() == {"context_tokens": target, "switching": True}
             final = _wait_idle(client)
-            assert final["context_tokens"] == 65536
+            assert final["context_tokens"] == target
             assert final["last_error"] is None
-            unchanged = client.post("/switch", json={"context_tokens": 65536})
-            assert unchanged.json() == {"context_tokens": 65536, "restarted": False}
+            unchanged = client.post("/switch", json={"context_tokens": target})
+            assert unchanged.json() == {"context_tokens": target, "restarted": False}
     finally:
         server.shutdown()
         server.server_close()

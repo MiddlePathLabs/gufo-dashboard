@@ -55,6 +55,7 @@ def create_handler(
     profiles: tuple[int, ...],
     switch_timeout: float = 600.0,
     state_ttl: float = 2.0,
+    yarn_profile: int | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     switch_lock = threading.Lock()
     cache_lock = threading.Lock()
@@ -118,6 +119,7 @@ def create_handler(
                 {
                     "context_tokens": cached_context(),
                     "profiles": profiles,
+                    **({"yarn_profile": yarn_profile} if yarn_profile is not None else {}),
                     "switching": switching,
                     "last_error": None if switching else status["last_error"],
                 },
@@ -169,6 +171,9 @@ def main() -> None:
         help="comma-separated context sizes the served model supports, e.g. 32768,65536",
     )
     parser.add_argument(
+        "--yarn-profile", type=int, help="profile token count that the driver launches with YaRN"
+    )
+    parser.add_argument(
         "--switch-timeout",
         type=float,
         default=600.0,
@@ -185,8 +190,11 @@ def main() -> None:
         profiles = parse_profiles(args.profiles)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.yarn_profile is not None and args.yarn_profile not in profiles:
+        parser.error("--yarn-profile must be one of --profiles")
     ThreadingHTTPServer(
-        ("127.0.0.1", args.port), create_handler(args.driver, profiles, args.switch_timeout)
+        ("127.0.0.1", args.port),
+        create_handler(args.driver, profiles, args.switch_timeout, yarn_profile=args.yarn_profile),
     ).serve_forever()
 
 

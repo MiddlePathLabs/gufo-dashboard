@@ -350,13 +350,14 @@
   // 131072 -> "128K", 1048576 -> "1M"; sizes that are not whole K stay exact.
   function contextLabel(tokens) {
     if (!isNum(tokens) || tokens <= 0) return "Unknown";
-    if (tokens % 1048576 === 0) return `${tokens / 1048576}M`;
-    if (tokens % 1024 === 0) return `${tokens / 1024}K`;
-    return fInt(tokens);
+    let size = fInt(tokens);
+    if (tokens % 1048576 === 0) size = `${tokens / 1048576}M`;
+    else if (tokens % 1024 === 0) size = `${tokens / 1024}K`;
+    return tokens === state.contextInfo?.yarn_profile ? `${size} YaRN` : size;
   }
   const contextOption = (tokens) => {
     const label = contextLabel(tokens);
-    return label === fInt(tokens) ? `${label} tokens` : `${label} · ${fInt(tokens)} tokens`;
+    return tokens % 1024 === 0 ? `${label} · ${fInt(tokens)} tokens` : `${label} tokens`;
   };
   function renderContextControls() {
     const info = state.contextInfo;
@@ -371,7 +372,7 @@
     const select = $("context-select");
     // Rebuild only when the advertised list changes, so polling never resets
     // an open dropdown.
-    const key = profiles.join(",");
+    const key = `${profiles.join(",")}/${info.yarn_profile ?? ""}`;
     if (select.dataset.profiles !== key) {
       select.dataset.profiles = key;
       select.replaceChildren(...profiles.map((p) => new Option(contextOption(p), String(p))));
