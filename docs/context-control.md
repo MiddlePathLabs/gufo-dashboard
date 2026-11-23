@@ -84,6 +84,34 @@ same two actions and pass it to `--driver`:
 
 The controller only passes values from `--profiles` to `switch`.
 
+### Session counts
+
+Add `--session-profiles 1,2,3,4` (and optionally `--memory-file PATH`) to let
+the dashboard restart Gufo with a different `--sessions` as well. The driver
+then needs:
+
+- `driver state` prints `CONTEXT SESSIONS`, for example `131072 2`.
+- `driver switch N S` starts Gufo with `--context N --sessions S`.
+- `driver memory` prints, as JSON, the state memory the last Gufo start
+  reported, or `{}` while it is loading:
+  `{"outcome":"loaded","context_tokens":131072,"sessions":1,"per_session_bytes":3625975808,"capacity_bytes":32498515968}`.
+  Use `"outcome":"refused"` with the figures from Gufo's "exceeds state
+  capacity" error when the sessions did not fit.
+
+From those figures the controller grades every context and session pair the
+way Gufo admits them, and the dashboard labels each session count:
+
+| Grade | Meaning |
+| --- | --- |
+| `fits` | every session holds its full context |
+| `shared` | they do not all fit at full context, so the sessions share their K/V memory: long requests may wait, or the newest be stopped to free memory |
+| `refused` | Gufo would not start; the controller rejects the switch with `422` |
+| `unknown` | nothing measured yet; the switch is allowed |
+
+One measured context is scaled to the others, which overstates larger
+contexts. Each newly measured context refines the estimate, and a refusal
+Gufo reports is remembered for that pair.
+
 ## What a switch interrupts
 
 The restart interrupts active Gufo requests while the model reloads. Dashboard
@@ -98,7 +126,8 @@ Another supervisor can use the same API without the bundled controller:
 | Request | Response |
 | --- | --- |
 | `GET /state` | `{"context_tokens":65536,"profiles":[32768,65536,131072],"switching":false,"last_error":null}` |
-| `POST /switch` with `{"context_tokens":32768}` | `202 {"context_tokens":32768,"switching":true}` once the switch has started, or `200 {"context_tokens":32768,"restarted":false}` when already at that size |
+| `GET /state` with session profiles | adds `"sessions":1,"session_profiles":[1,2,4],"fit":{"65536":{"1":"fits","2":"fits","4":"shared"}},"memory":{"capacity_bytes":…,"per_session_bytes":{"65536":…},"measured":[131072]}` |
+| `POST /switch` with `{"context_tokens":32768}` | `202 {"context_tokens":32768,"switching":true}` once the switch has started, or `200 {"context_tokens":32768,"restarted":false}` when already at that size; add `"sessions":2` to change the session count too (without it the running count is kept) |
 
 `context_tokens` is the configured context for the new or current process; it
 may be `null` when no process is present. The bundled controller runs the

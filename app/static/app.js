@@ -33,7 +33,8 @@
     contextInfo: null,
     contextRequesting: false,
     contextError: "",
-    contextChoice: null, // size picked in the dropdown; null = follow the running size
+    contextChoice: null,
+    sessionsChoice: null, // session count picked; null = follow the running count // size picked in the dropdown; null = follow the running size
   };
 
   // ------------------------------------------------------------------ utils
@@ -359,12 +360,48 @@
     const label = contextLabel(tokens);
     return tokens % 1024 === 0 ? `${label} · ${fInt(tokens)} tokens` : `${label} tokens`;
   };
+  const sessionsLabel = (n) => `${n} session${n === 1 ? "" : "s"}`;
+  const fitVerdict = (info, tokens, sessions) => info?.fit?.[String(tokens)]?.[String(sessions)] ?? "unknown";
+  const fitSuffix = { fits: "", shared: " · shared memory", refused: " · won't fit", unknown: " · not measured" };
+  // The session count to restart with: the picked one, else the running one,
+  // moved down to the largest that fits when the chosen context refuses it.
+  function sessionsFor(info, tokens) {
+    const counts = (Array.isArray(info?.session_profiles) ? info.session_profiles : []).filter((n) => isNum(n) && n > 0);
+    if (!counts.length) return null;
+    let pick = state.sessionsChoice ?? (counts.includes(info.sessions) ? info.sessions : counts[0]);
+    if (!counts.includes(pick)) pick = counts[0];
+    if (fitVerdict(info, tokens, pick) === "refused") {
+      const ok = counts.filter((n) => fitVerdict(info, tokens, n) !== "refused");
+      pick = ok.length ? ok[ok.length - 1] : pick;
+    }
+    return pick;
+  }
+  function fitNote(info, tokens, sessions) {
+    const verdict = fitVerdict(info, tokens, sessions);
+    const size = info.memory?.per_session_bytes?.[String(tokens)];
+    const free = info.memory?.capacity_bytes;
+    const counts = info.session_profiles || [];
+    const full = counts.filter((n) => fitVerdict(info, tokens, n) === "fits");
+    const ctx = contextLabel(tokens);
+    const est = isNum(size) && isNum(free) ? ` (about ${fBytes(sessions * size)} of ${fBytes(free)} free)` : "";
+    if (verdict === "fits") return sessions === 1 ? `One session holds the full ${ctx} context${est}.` : `Each of the ${sessions} sessions holds the full ${ctx} context${est}.`;
+    if (verdict === "shared") {
+      const most = full.length ? `Only ${sessionsLabel(full[full.length - 1])} fit` : "Not every session fits";
+      const need = isNum(size) && isNum(free) ? ` (all at full context would need ${fBytes(sessions * size)}; ${fBytes(free)} free)` : "";
+      return `${most} at full ${ctx}. With ${sessions}, sessions share their context memory: long requests may wait, or the newest may be stopped to free memory${need}.`;
+    }
+    if (verdict === "refused") return `${sessionsLabel(sessions)} at ${ctx} won't fit in GPU memory; Gufo would not start.`;
+    return "Memory use is not measured yet; Gufo reports it after it loads.";
+  }
   function renderContextControls() {
     const info = state.contextInfo;
     $("context-controls").hidden = !info?.available;
     if (!info?.available) return;
     const current = info.context_tokens;
-    const label = contextLabel(current);
+    const counts = (Array.isArray(info.session_profiles) ? info.session_profiles : []).filter((n) => isNum(n) && n > 0);
+    const hasSessions = counts.length > 0;
+    const running = hasSessions && isNum(info.sessions) ? ` · ${sessionsLabel(info.sessions)}` : "";
+    const label = contextLabel(current) + running;
     const ready = state.status?.online && state.status?.context_length === current;
     $("context-current").textContent = info.switching || state.contextRequesting ? "Restarting…" : ready ? `${label} active` : current ? `${label} loading…` : "Gufo unavailable";
     $("context-feedback").textContent = state.contextError || info.last_error || (current && !ready ? "Gufo is loading the model. Dashboard proxying will resume when ready." : "Switching reloads Gufo; dashboard history remains.");
@@ -382,7 +419,32 @@
     if (choice !== undefined) select.value = String(choice);
     const busy = !!info.switching || state.contextRequesting;
     select.disabled = busy || !profiles.length;
-    $("context-apply").disabled = busy || choice === undefined || choice === current;
+
+    $("sessions-wrap").hidden = !hasSessions;
+    $("context-fit").hidden = !hasSessions || choice === undefined;
+    let sessions = null;
+    if (hasSessions && choice !== undefined) {
+      sessions = sessionsFor(info, choice);
+      const sessionsSelect = $("sessions-select");
+      const verdicts = counts.map((n) => fitVerdict(info, choice, n));
+      const sessionsKey = `${choice}/${counts.join(",")}/${verdicts.join(",")}`;
+      if (sessionsSelect.dataset.key !== sessionsKey) {
+        sessionsSelect.dataset.key = sessionsKey;
+        sessionsSelect.replaceChildren(...counts.map((n, i) => {
+          const option = new Option(`${n}${fitSuffix[verdicts[i]] ?? ""}`, String(n));
+          option.disabled = verdicts[i] === "refused";
+          return option;
+        }));
+      }
+      sessionsSelect.value = String(sessions);
+      sessionsSelect.disabled = busy;
+      const fit = $("context-fit");
+      fit.dataset.verdict = fitVerdict(info, choice, sessions);
+      fit.textContent = fitNote(info, choice, sessions);
+    }
+    const same = choice === current && (!hasSessions || sessions === info.sessions);
+    const refused = hasSessions && fitVerdict(info, choice, sessions) === "refused";
+    $("context-apply").disabled = busy || choice === undefined || same || refused;
   }
 
   async function refreshContext() {
@@ -400,17 +462,29 @@
     state.contextChoice = Number($("context-select").value);
     renderContextControls();
   });
+  $("sessions-select").addEventListener("change", () => {
+    state.sessionsChoice = Number($("sessions-select").value);
+    renderContextControls();
+  });
   $("context-apply").addEventListener("click", () => {
+    const info = state.contextInfo;
     const value = Number($("context-select").value);
-    if (!value || state.contextRequesting || state.contextInfo?.switching || value === state.contextInfo?.context_tokens) return;
-    requestedContext = value;
-    $("context-dialog-title").textContent = `Switch Gufo to ${contextLabel(value)}?`;
+    const sessions = $("sessions-wrap").hidden ? null : Number($("sessions-select").value);
+    if (!value || state.contextRequesting || info?.switching) return;
+    if (value === info?.context_tokens && (sessions === null || sessions === info?.sessions)) return;
+    if (sessions !== null && fitVerdict(info, value, sessions) === "refused") return;
+    requestedContext = { value, sessions };
+    const target = contextLabel(value) + (sessions === null ? "" : ` · ${sessionsLabel(sessions)}`);
+    $("context-dialog-title").textContent = `Switch Gufo to ${target}?`;
+    const shared = sessions !== null && fitVerdict(info, value, sessions) === "shared";
+    $("context-dialog-body").textContent = "Gufo will restart and reload the model. Active requests will stop. The dashboard and its history will stay available."
+      + (shared ? " These sessions will share context memory, so long requests may wait." : "");
     $("context-dialog").returnValue = "";
     $("context-dialog").showModal();
   });
   $("context-dialog").addEventListener("close", async () => {
     if ($("context-dialog").returnValue !== "switch" || !requestedContext) return;
-    const value = requestedContext;
+    const { value, sessions } = requestedContext;
     requestedContext = null;
     state.contextRequesting = true;
     state.contextError = "";
@@ -418,11 +492,12 @@
     try {
       const response = await fetch("/api/context-profile", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ context_tokens: value }),
+        body: JSON.stringify(sessions === null ? { context_tokens: value } : { context_tokens: value, sessions }),
       });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.detail || `HTTP ${response.status}`);
       state.contextChoice = null;
+      state.sessionsChoice = null;
       await refreshStatus();
     } catch (error) {
       state.contextError = `Switch failed: ${error.message}`;

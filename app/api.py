@@ -68,6 +68,7 @@ def host_status(request: Request) -> dict[str, Any]:
 # it advertises its list in /state and rejects anything else with 422.
 CONTEXT_MIN = 512
 CONTEXT_MAX = 16_777_216
+SESSIONS_MAX = 64
 # Controller statuses that describe the request; anything else is a gateway fault.
 _CONTROLLER_PASSTHROUGH = frozenset({409, 422})
 
@@ -105,10 +106,16 @@ async def switch_context_profile(request: Request, payload: ClearBody) -> dict[s
     value = payload.get("context_tokens") if isinstance(payload, dict) else None
     if type(value) is not int or not CONTEXT_MIN <= value <= CONTEXT_MAX:
         raise HTTPException(422, "context_tokens must be one of the controller's profiles")
+    body: dict[str, int] = {"context_tokens": value}
+    sessions = payload.get("sessions") if isinstance(payload, dict) else None
+    if sessions is not None:
+        if type(sessions) is not int or not 1 <= sessions <= SESSIONS_MAX:
+            raise HTTPException(422, "sessions must be one of the controller's session counts")
+        body["sessions"] = sessions
     try:
         response = await ctx.client.post(
             ctx.settings.gufo_control_url + "/switch",
-            json={"context_tokens": value},
+            json=body,
             timeout=10.0,
         )
     except httpx.HTTPError:

@@ -84,8 +84,10 @@
           <div class="context-head"><strong>Context size</strong><span id="context-current" class="muted">Checking…</span></div>
           <div class="context-options">
             <label class="select"><span>Restart with</span><select id="context-select"></select></label>
+            <label id="sessions-wrap" class="select" hidden><span>Sessions</span><select id="sessions-select"></select></label>
             <button id="context-apply" type="button" class="btn">Restart Gufo</button>
           </div>
+          <p id="context-fit" class="note context-fit" hidden></p>
           <p id="context-feedback" class="note" role="status">Switching reloads Gufo; dashboard history remains.</p>
         </div>
       </section>
@@ -275,7 +277,7 @@
 </main>
 
 <dialog id="help-dialog"><form method="dialog"><div class="panel-head"><h2 id="help-heading">Metric help</h2><button class="btn" value="close" aria-label="Close help">Close</button></div><p id="help-body"></p></form></dialog>
-<dialog id="context-dialog"><form method="dialog"><h3 id="context-dialog-title">Switch context?</h3><p>Gufo will restart and reload the model. Active requests will stop. The dashboard and its history will stay available.</p><div class="dialog-actions"><button class="btn" value="cancel">Cancel</button><button class="btn" value="switch">Restart Gufo</button></div></form></dialog>
+<dialog id="context-dialog"><form method="dialog"><h3 id="context-dialog-title">Switch context?</h3><p id="context-dialog-body">Gufo will restart and reload the model. Active requests will stop. The dashboard and its history will stay available.</p><div class="dialog-actions"><button class="btn" value="cancel">Cancel</button><button class="btn" value="switch">Restart Gufo</button></div></form></dialog>
 
 <dialog id="content-clear-dialog">
   <form method="dialog">

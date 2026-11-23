@@ -144,3 +144,18 @@ def test_context_profile_forwards_any_sane_size(
         assert client.post("/api/context-profile", json={"context_tokens": 100000}).is_success
     # The controller, not the dashboard, decides whether it is advertised.
     assert received == [{"context_tokens": 100000}]
+
+
+def test_session_count_is_forwarded(controlled_dash: tuple[Dash, list[dict[str, Any]]]) -> None:
+    dash, received = controlled_dash
+    with dash.client() as client:
+        ok = client.post("/api/context-profile", json={"context_tokens": 131072, "sessions": 2})
+        for bad in (0, 65, True, "2", 2.0):
+            assert (
+                client.post(
+                    "/api/context-profile", json={"context_tokens": 131072, "sessions": bad}
+                ).status_code
+                == 422
+            )
+    assert ok.is_success
+    assert received == [{"context_tokens": 131072, "sessions": 2}]
