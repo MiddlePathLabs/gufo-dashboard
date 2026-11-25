@@ -94,7 +94,7 @@ then needs:
 - `driver switch N S` starts Gufo with `--context N --sessions S`.
 - `driver memory` prints, as JSON, the state memory the last Gufo start
   reported, or `{}` while it is loading:
-  `{"outcome":"loaded","context_tokens":131072,"sessions":1,"per_session_bytes":3625975808,"capacity_bytes":32498515968}`.
+  `{"outcome":"loaded","context_tokens":131072,"sessions":1,"per_session_bytes":4294967296,"capacity_bytes":34359738368}`.
   Use `"outcome":"refused"` with the figures from Gufo's "exceeds state
   capacity" error when the sessions did not fit.
 

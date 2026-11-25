@@ -125,6 +125,13 @@ client messages require changing the server's WebSocket configuration.
 
 ### Projection port
 
+> **Experimental.** Runtime residual projection (`--projection-vector`,
+> `--projection-default-on`) is not in upstream Gufo yet; it needs a Gufo build
+> that adds it. Upstream Gufo ignores the `projection` field, so with
+> `PROJECTION_PORT` set against it, requests on the projection port run
+> unsteered while the dashboard still records them as projected. Leave
+> `PROJECTION_PORT` empty unless your Gufo build supports projection.
+
 Gufo builds with a runtime residual projection (`--projection-vector`) steer a
 Chat Completions request only when its body sets `"projection": true`. Set
 `PROJECTION_PORT` (for example `8082`) to open a second listener for clients that

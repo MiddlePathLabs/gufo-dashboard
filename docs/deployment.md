@@ -101,7 +101,7 @@ must be 3.12 or later. CI exercises 3.12, 3.13, and 3.14.
 | `DASHBOARD_HOST` | `0.0.0.0` | Listen address; use `127.0.0.1` for local-only host-network or Python runs |
 | `DASHBOARD_PORT` | `8081` | Listen port, 1–65535 |
 | `PROJECTION_MODEL_SUFFIX` | `-projection` | Appended to model ids listed on the projection port and stripped from requests there; empty lists the plain ids. At most 64 characters, no spaces, `/`, `?` or `#` |
-| `PROJECTION_PORT` | empty (off) | Optional second listen port whose Chat Completions default to `"projection": true`; while set, the main port instead pins `"projection": false` on them. Must differ from `DASHBOARD_PORT`. See the README's projection port section |
+| `PROJECTION_PORT` | empty (off) | Optional second listen port whose Chat Completions default to `"projection": true`; while set, the main port instead pins `"projection": false` on them. Must differ from `DASHBOARD_PORT`. Needs a Gufo build with residual projection, not yet in upstream Gufo. See the README's projection port section |
 | `DASHBOARD_ALLOWED_HOSTS` | `localhost` | Comma-separated exact hostnames accepted in requests; IP literals are always accepted |
 | `CAPTURE_CONTENT` | `false` | Opt-in latest-user/visible-answer text capture; restart to change |
 | `CONTENT_RETENTION_DAYS` | `7` | Positive text retention window, independent of metrics |
