@@ -1,11 +1,12 @@
 """Several Gufo servers behind one dashboard, routed by model id.
 
 Gufo serves one LLM per process. A configuration that keeps two models
-resident runs two servers; ``GUFO_BACKENDS`` lists every server the dashboard
-may forward to, in priority order. The registry polls each one's
+resident runs two servers; ``GUFO_BASE_URL`` and ``GUFO_EXTRA_BACKENDS`` list
+every server the dashboard may forward to, in priority order. The registry polls each one's
 ``/v1/models`` and routes a request naming a model to the server that serves
 it. Requests without a known model go to the primary: the first server that
-answered, else the first listed. Each configured server is polled independently for readiness and metrics.
+answered, else the first listed. Each configured server is polled independently
+for readiness and metrics.
 
 With one backend (the default, ``GUFO_BASE_URL`` alone) nothing is polled and
 every request goes to it, exactly as before.

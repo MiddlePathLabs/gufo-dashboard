@@ -2,13 +2,22 @@
 
 ## Unreleased
 
+- Route optional additional Gufo backends by JSON model ID, including unrecorded
+  endpoints; retain single-backend defaults and normalize projection aliases once.
+- Collect metrics from every configured backend and show each ready engine in
+  Live operations. Multi-model request analysis defaults to all models.
+- Advertise config-specific context/session capabilities and invalidate memory-fit
+  history when configurations, runtime identity, or successful-load memory figures change.
+  Failed config discovery preserves history; session-disabled configs keep the
+  driver's configured session argument.
+- Limit chart responses to 10,000 buckets and reject larger allocations with `422`.
 - Add an optional projection port: with `PROJECTION_PORT` set (for example
   `8082`), a second listener adds `"projection": true` to Chat Completions
   requests that leave it out, so clients get Gufo's runtime residual
   projection without changing their bodies; the main port then pins
   `"projection": false` on such requests instead, so a Gufo started with
   `--projection-default-on` cannot steer them, and
-  both share one Gufo server. Endpoints where Gufo ignores the field are
+  both share the configured Gufo backends. Endpoints where Gufo ignores the field are
   refused on that port rather than run unsteered. Requests record their
   projection state (schema version 3 adds the column in place), with a `PROJ`
   badge, a request-detail row and a Projection activity filter.

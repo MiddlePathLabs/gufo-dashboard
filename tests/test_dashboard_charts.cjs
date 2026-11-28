@@ -72,3 +72,52 @@ test("dual-model setup shows all traffic by default and preserves a chosen filte
   await refreshModels();
   assert.equal(modelSel.value, "inkling");
 });
+
+const renderConfigSource = appScript.slice(appScript.indexOf("  function renderConfigControls(info)"), appScript.indexOf("  function renderContextControls()"));
+test("config controls follow capabilities instead of config order", () => {
+  const elements = new Map();
+  const get = (id) => {
+    if (!elements.has(id)) elements.set(id, { dataset: {}, replaceChildren() {} });
+    return elements.get(id);
+  };
+  const render = runInNewContext(renderConfigSource + "\nrenderConfigControls", {
+    $: get, state: { models: [], configChoice: null },
+    Option: function (label, value) { this.label = label; this.value = value; },
+  });
+  const configs = [{ name: "first", label: "First" }, { name: "second", label: "Second" }];
+  assert.equal(render({ configs, config: "second", context_control: true }), true);
+  assert.equal(get("context-block").hidden, false);
+  assert.equal(render({ configs, config: "first", context_control: false }), false);
+  assert.equal(get("context-block").hidden, true);
+  // An older controller without config capabilities still works.
+  assert.equal(render({}), true);
+  assert.equal(get("context-block").hidden, false);
+  assert.equal(get("config-block").hidden, true);
+});
+
+
+const renderContextSource = appScript.slice(appScript.indexOf("  function renderContextControls()"), appScript.indexOf("  async function refreshContext()"));
+test("session_control false hides session controls and does not request a session-only restart", () => {
+  const elements = new Map();
+  const get = (id) => {
+    if (!elements.has(id)) elements.set(id, { dataset: {}, replaceChildren() {} });
+    return elements.get(id);
+  };
+  const info = {available: true, context_tokens: 4096, profiles: [4096, 8192], sessions: 1, session_profiles: [1, 2], session_control: false};
+  const state = {contextInfo: info, status: {online: true, context_length:4096}, contextChoice:4096, sessionsChoice:2};
+  const render = runInNewContext(renderContextSource + "\nrenderContextControls", {
+    $:get, state, isNum:Number.isFinite, renderConfigControls:()=>true,
+    contextLabel:String, contextOption:String, sessionsLabel:String,
+    sessionsFor:()=>2, fitVerdict:()=>"fits", fitSuffix:{fits:""}, fitNote:()=>"fits",
+    Option:function(label,value){this.label=label;this.value=value;},
+  });
+  render();
+  assert.equal(get("sessions-wrap").hidden,true);
+  assert.equal(get("context-fit").hidden,true);
+  assert.equal(get("context-apply").disabled,true);
+  delete info.session_control;
+  render();
+  assert.equal(get("sessions-wrap").hidden,false);
+  assert.equal(get("context-fit").hidden,false);
+  assert.equal(get("context-apply").disabled,false);
+});

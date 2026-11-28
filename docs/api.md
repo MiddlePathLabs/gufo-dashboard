@@ -13,8 +13,9 @@ Interactive OpenAPI pages are disabled.
 | GET | `/api/status` | Dashboard package `version`, upstream online state, model, observed ready duration, gauges, in-flight requests, pipeline counters, content-capture settings, and unattributed-token estimate |
 | GET | `/api/host-status` | Current Linux CPU and RAM readings plus AMD GPU busy, VRAM, and GTT when available; missing readings are `null` |
 | GET | `/api/context-profile` | Available Gufo context profiles and the configured process context, when an external controller is configured |
-| POST | `/api/context-profile` | Body `{"context_tokens":65536}`; restart Gufo at one of the sizes the controller advertises in `profiles` |
-| GET | `/api/models` | `models` array and `current` model |
+| POST | `/api/context-profile` | Body `{"context_tokens":65536}`, optionally `"sessions":2`; restart Gufo using a profile and session count advertised by the controller |
+| POST | `/api/model-config` | Body `{"config":"model-a"}`; load a controller-advertised configuration; see [controller contract](context-control.md#model-configurations) |
+| GET | `/api/models` | Historical and serving `models`, primary `current` model, and `serving` model IDs |
 | GET | `/api/summary` | `range`, `model`; counts and per-model metrics |
 | GET | `/api/timeseries` | `range`, `model`, `bucket`, optional time bounds, totals and per-model series |
 | GET | `/api/activity` | `limit`, `before` or `after`, `model`, `filter`, optional time bounds and chart drilldown parameters |
@@ -34,7 +35,9 @@ Interactive OpenAPI pages are disabled.
 - `model`: optional exact identifier, up to 128 characters. Omitting it gives
   counts across models and separate performance metrics for each model.
 - `bucket`: `auto` (default) or an integer number of milliseconds, at least 1000
-  and at most 12 digits. Automatic bucketing targets about 120 buckets.
+  and at most 12 digits. Automatic bucketing targets about 120 buckets. Every response is limited to
+  10,000 buckets, including explicit buckets and rollups. Requests exceeding the
+  limit return `422`; increase the bucket size or shorten the window.
 - `start_ms` and `end_ms` define a half-open window. Supply both or omit both.
   With explicit bounds, the time series uses retained requests in that window.
   Activity applies the same bounds to requests and lifecycle events, including during pagination.
@@ -43,6 +46,13 @@ Interactive OpenAPI pages are disabled.
   `partial`. `content` selects requests with retained question or answer text;
   `partial` selects those with partial or truncated text. Neither includes text
   previews. Filters apply to request rows; lifecycle events remain in the feed.
+
+With multiple backends, `/api/status.per_model` contains each ready model's
+status and live gauges. Top-level counters and processing/queue counts cover
+ready engines; aggregate speed gauges are `null` when several engines are ready.
+Top-level `model` and `context_length` describe the primary. Unattributed-token
+estimates are unavailable in multi-backend mode. In single-backend mode,
+`per_model` is empty and the existing top-level status fields are used.
 
 `/api/status` reports the installed package version. Source-only runs without
 package metadata report `unknown (source checkout)`.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import threading
@@ -15,10 +16,12 @@ import pytest
 from scripts.context_controller import (
     MemoryModel,
     create_handler,
+    current_capabilities,
     current_context,
     current_state,
     parse_profiles,
     parse_session_profiles,
+    read_memory,
 )
 
 
@@ -245,7 +248,8 @@ def test_memory_model_grades_pairs_like_gufo(tmp_path: Path) -> None:
     assert model.verdict(262144, 4) == "refused"
     again = MemoryModel(path)
     assert again.verdict(262144, 4) == "refused"
-    assert again.capacity == 27 * GiB
+    assert again.capacity == 30 * GiB
+    assert again.points == {131072: 4 * GiB, 65536: int(2.5 * GiB)}
     assert again.describe((131072,), (1, 2))["fit"] == {"131072": {"1": "fits", "2": "fits"}}
 
 
@@ -307,3 +311,299 @@ def test_controller_switches_sessions_and_refuses_what_does_not_fit(
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_memory_measurements_reset_for_capacity_runtime_and_config(tmp_path: Path) -> None:
+    path = tmp_path / "memory.json"
+    model = MemoryModel(path)
+    model.select_namespace("small")
+    model.ingest({**_loaded(4096, 4, 8, 16), "outcome": "refused", "identity": "runtime-a"})
+    assert model.verdict(4096, 4) == "refused"
+    model.ingest({**_loaded(4096, 1, 8, 128), "identity": "runtime-a"})
+    assert model.verdict(4096, 4) == "fits"
+    model.ingest({**_loaded(4096, 1, 64, 128), "identity": "runtime-b"})
+    assert model.verdict(4096, 4) != "fits"
+    restored = MemoryModel(path)
+    assert restored.namespace == "small" and restored.identity == "runtime-b"
+    assert restored.per_session(4096) == 64
+    restored.select_namespace("other")
+    assert restored.verdict(4096, 4) == "unknown"
+    assert MemoryModel(path).namespace == "other"
+    assert MemoryModel(path).capacity is None
+
+
+def test_second_config_context_control_uses_driver_capabilities(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.write_text("4096 1")
+    caps = tmp_path / "capabilities"
+    caps.write_text('{"context":true,"sessions":false}')
+    driver = tmp_path / "driver"
+    driver.write_text(
+        "#!/usr/bin/env python3\n"
+        "import pathlib,sys\n"
+        f"state=pathlib.Path({str(state)!r})\n"
+        f"caps=pathlib.Path({str(caps)!r})\n"
+        "a=sys.argv[1]\n"
+        "if a=='config': print('second')\n"
+        "elif a=='capabilities': print(caps.read_text())\n"
+        "elif a=='state': print(state.read_text())\n"
+        "elif a=='switch':\n"
+        "    assert len(sys.argv)==4\n"
+        "    state.write_text(sys.argv[2]+' '+sys.argv[3])\n"
+        "elif a=='memory': print('{}')\n"
+    )
+    driver.chmod(0o755)
+    server, thread = _serve(
+        driver,
+        profiles=(4096, 8192),
+        session_profiles=(1, 2),
+        state_ttl=0,
+        configs=({"name": "first", "label": "First"}, {"name": "second", "label": "Second"}),
+    )
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{server.server_port}") as client:
+            body = client.get("/state").json()
+            assert body["context_control"] is True
+            assert body["session_control"] is False
+            assert (
+                client.post("/switch", json={"context_tokens": 8192, "sessions": 2}).status_code
+                == 422
+            )
+            assert client.post("/switch", json={"context_tokens": 8192}).status_code == 202
+            assert _wait_idle(client)["context_tokens"] == 8192
+            caps.write_text('{"context":false,"sessions":false}')
+            assert client.get("/state").json()["context_control"] is False
+            assert client.post("/switch", json={"context_tokens": 4096}).status_code == 409
+            # Existing config drivers need no new command when state is known.
+            caps.write_text("not JSON")
+            assert client.get("/state").json()["context_control"] is True
+            assert client.post("/switch", json={"context_tokens": 4096}).status_code == 202
+            assert _wait_idle(client)["context_tokens"] == 4096
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+@pytest.mark.parametrize("identity", ["", 123, "x" * 129])
+def test_invalid_optional_identity_keeps_memory_figures(tmp_path: Path, identity: object) -> None:
+    driver = tmp_path / "driver"
+    report = {**_loaded(4096, 1, 4, 16), "identity": identity}
+    driver.write_text("#!/usr/bin/env python3\nprint(" + repr(json.dumps(report)) + ")\n")
+    driver.chmod(0o755)
+    result = read_memory(driver)
+    assert result == _loaded(4096, 1, 4, 16)
+    model = MemoryModel()
+    model.ingest({**_loaded(4096, 1, 4, 16), "identity": "known-runtime"})
+    model.ingest(result)
+    assert model.identity == "known-runtime"
+    assert model.verdict(4096, 2) == "fits"
+
+
+def test_refusal_drift_keeps_loaded_history_and_size_change_alone_resets() -> None:
+    model = MemoryModel()
+    model.ingest(_loaded(4096, 1, 4, 32))
+    model.ingest(_loaded(8192, 1, 8, 32))
+    model.ingest({**_loaded(4096, 4, 20, 12), "outcome": "refused"})
+    assert model.points == {4096: 4, 8192: 8}
+    assert model.capacity == 32 and model.loaded == {(4096, 1), (8192, 1)}
+    assert model.verdict(4096, 4) == "refused"
+    # Same capacity and identity: only the successful measured size changes.
+    model.ingest(_loaded(4096, 1, 12, 32))
+    assert model.points == {4096: 12}
+    assert model.loaded == {(4096, 1)} and not model.refused
+
+
+def test_legacy_memory_file_adopts_first_known_namespace(tmp_path: Path) -> None:
+    path = tmp_path / "memory.json"
+    path.write_text(
+        json.dumps(
+            {
+                "capacity_bytes": 16,
+                "per_session_bytes": {"4096": 4},
+                "loaded": [[4096, 1]],
+                "refused": [[4096, 4]],
+            }
+        )
+    )
+    model = MemoryModel(path)
+    model.select_namespace("alpha")
+    assert model.verdict(4096, 4) == "refused"
+    assert model.points == {4096: 4}
+    restored = MemoryModel(path)
+    assert restored.namespace == "alpha"
+    restored.select_namespace("beta")
+    assert restored.verdict(4096, 4) == "unknown"
+
+
+def test_failed_config_polls_and_switch_in_progress_preserve_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scripts.context_controller as cc
+
+    path = tmp_path / "memory.json"
+    model = MemoryModel(path)
+    model.select_namespace("alpha")
+    model.ingest(_loaded(4096, 1, 4, 32))
+    model.ingest({**_loaded(4096, 4, 4, 32), "outcome": "refused"})
+    before = path.read_bytes()
+    config: list[str | None] = [None]
+    monkeypatch.setattr(cc, "current_state", lambda _: (4096, 1))
+    monkeypatch.setattr(cc, "current_config", lambda _: config[0])
+    monkeypatch.setattr(cc, "current_capabilities", lambda *_: {"context": True, "sessions": True})
+    monkeypatch.setattr(
+        cc, "read_memory", lambda _: _loaded(4096, 1, 99, 999) if config[0] is None else None
+    )
+    gate = tmp_path / "gate"
+    driver = tmp_path / "driver"
+    driver.write_text(
+        "#!/usr/bin/env python3\nimport pathlib,time\n"
+        + f"while not pathlib.Path({str(gate)!r}).exists(): time.sleep(.01)\n"
+    )
+    driver.chmod(0o755)
+    server, thread = _serve(
+        driver,
+        profiles=(4096, 8192),
+        session_profiles=(1, 4),
+        memory=model,
+        state_ttl=0,
+        configs=({"name": "alpha", "label": "A"}, {"name": "beta", "label": "B"}),
+    )
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{server.server_port}") as client:
+            for _ in range(2):
+                assert client.get("/state").json()["config"] is None
+                assert path.read_bytes() == before
+            assert (
+                client.post("/switch", json={"context_tokens": 8192, "sessions": 1}).status_code
+                == 202
+            )
+            config[0] = "beta"
+            assert client.get("/state").json()["switching"] is True
+            assert model.namespace == "alpha" and path.read_bytes() == before
+            gate.touch()
+            _wait_idle(client)
+            client.get("/state")
+            assert model.namespace == "beta" and model.verdict(4096, 4) == "unknown"
+    finally:
+        gate.touch()
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+def test_stopped_legacy_driver_keeps_context_switch_available(tmp_path: Path) -> None:
+    driver = tmp_path / "driver"
+    marker = tmp_path / "switched"
+    driver.write_text(
+        "#!/usr/bin/env python3\nimport pathlib,sys\n"
+        "if sys.argv[1]=='config': print('second')\n"
+        f"elif sys.argv[1]=='switch': pathlib.Path({str(marker)!r}).write_text(' '.join(sys.argv[2:]))\n"
+        "else: sys.exit(1)\n"
+    )
+    driver.chmod(0o755)
+    assert current_capabilities(driver, (None, None)) == {"context": True, "sessions": False}
+    server, thread = _serve(
+        driver,
+        profiles=(4096, 8192),
+        session_profiles=(1, 2),
+        state_ttl=0,
+        configs=({"name": "first", "label": "F"}, {"name": "second", "label": "S"}),
+    )
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{server.server_port}") as client:
+            assert client.get("/state").json()["context_control"] is True
+            assert client.post("/switch", json={"context_tokens": 8192}).status_code == 202
+            assert _wait_idle(client)["last_error"] is None
+            assert marker.read_text() == "8192 1"
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+def test_memory_snapshot_and_config_reset_are_serialized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import scripts.context_controller as cc
+
+    reading = threading.Event()
+    release = threading.Event()
+    second_entered = threading.Event()
+    reset_during_read = threading.Event()
+    config = ["alpha"]
+
+    class BlockingMemory(MemoryModel):
+        def describe(
+            self, profiles: tuple[int, ...], sessions: tuple[int, ...]
+        ) -> dict[str, object]:
+            reading.set()
+            assert release.wait(5)
+            try:
+                return super().describe(profiles, sessions)
+            finally:
+                reading.clear()
+
+        def _reset(self) -> None:
+            if reading.is_set():
+                reset_during_read.set()
+            super()._reset()
+
+    model = BlockingMemory()
+    model.select_namespace("alpha")
+    model.ingest(_loaded(4096, 1, 4, 16))
+    monkeypatch.setattr(cc, "current_state", lambda _: (4096, 1))
+    monkeypatch.setattr(cc, "current_config", lambda _: config[0])
+    monkeypatch.setattr(cc, "current_capabilities", lambda *_: {"context": True, "sessions": True})
+    monkeypatch.setattr(cc, "read_memory", lambda _: None)
+    handler = create_handler(
+        tmp_path / "unused",
+        (4096,),
+        session_profiles=(1,),
+        memory=model,
+        state_ttl=0,
+        configs=({"name": "alpha", "label": "A"}, {"name": "beta", "label": "B"}),
+    )
+    original_get = handler.do_GET
+
+    def get(self: cc.BaseHTTPRequestHandler) -> None:
+        if self.headers.get("X-Test-Request") == "second":
+            second_entered.set()
+        original_get(self)
+
+    handler.do_GET = get
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    results: list[int] = []
+
+    def request(tag: str) -> None:
+        with httpx.Client() as client:
+            results.append(
+                client.get(
+                    f"http://127.0.0.1:{server.server_port}/state",
+                    headers={"X-Test-Request": tag},
+                    timeout=10,
+                ).status_code
+            )
+
+    first = threading.Thread(target=request, args=("first",))
+    second = threading.Thread(target=request, args=("second",))
+    try:
+        first.start()
+        assert reading.wait(5)
+        config[0] = "beta"
+        second.start()
+        assert second_entered.wait(5)
+        assert not reset_during_read.wait(0.15)
+    finally:
+        release.set()
+        first.join(timeout=10)
+        if second.ident is not None:
+            second.join(timeout=10)
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+    assert results == [200, 200]
+    assert not reset_during_read.is_set()
+    assert model.namespace == "beta"

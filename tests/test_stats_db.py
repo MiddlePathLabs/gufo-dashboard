@@ -521,3 +521,26 @@ def test_clear_requires_confirmation(dash: Dash) -> None:
         assert dash.rows() == []
         ev = c.get("/api/events").json()["events"]
         assert ev[0]["kind"] == "stats_cleared"
+
+
+def test_timeseries_limits_buckets_before_allocating(dash: Dash, conn: sqlite3.Connection) -> None:
+    end = 253_402_300_799_999
+    with pytest.raises(stats.TooManyBuckets):
+        stats.timeseries(conn, "all", None, NOW, "1000", window=(0, end))
+    with dash.client() as client:
+        params = {"start_ms": 0, "end_ms": end, "bucket": "1000"}
+        response = client.get("/api/timeseries", params=params)
+        assert response.status_code == 422
+        assert "10000 buckets" in response.json()["detail"]
+        # Automatic bucketing remains usable even for a very large window.
+        response = client.get("/api/timeseries", params={**params, "bucket": "auto"})
+        assert response.status_code == 200
+        assert len(response.json()["t"]) <= stats.MAX_TIMESERIES_BUCKETS
+        assert client.get("/api/health").status_code == 200
+    edge = stats.MAX_TIMESERIES_BUCKETS * 1000
+    assert (
+        len(stats.timeseries(conn, "all", None, NOW, "1000", window=(0, edge))["t"])
+        == stats.MAX_TIMESERIES_BUCKETS
+    )
+    with pytest.raises(stats.TooManyBuckets):
+        stats.timeseries(conn, "all", None, NOW, "1000", window=(0, edge + 1))

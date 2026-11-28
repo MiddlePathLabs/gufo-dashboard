@@ -25,6 +25,13 @@ RANGES_MS: dict[str, int | None] = {
     "30d": 30 * 86_400_000,
     "all": None,
 }
+MAX_TIMESERIES_BUCKETS = 10_000
+
+
+class TooManyBuckets(ValueError):
+    """The requested chart would exceed the response allocation limit."""
+
+
 BUCKETS_MS = (
     10_000,
     30_000,
@@ -356,6 +363,11 @@ def timeseries(
     t0 = (start // size) * size
     last = end - 1 if window else end
     n = (last - t0) // size + 1
+    if n > MAX_TIMESERIES_BUCKETS:
+        raise TooManyBuckets(
+            f"time series exceeds {MAX_TIMESERIES_BUCKETS} buckets; "
+            "use a larger bucket, auto bucketing, or a shorter window"
+        )
     xs = [t0 + i * size for i in range(n)]
 
     per_model: dict[str, dict[int, dict[str, Any]]] = {}

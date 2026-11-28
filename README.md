@@ -123,6 +123,40 @@ compression are negotiated independently on each side. The dashboard's
 Uvicorn server defaults to a 16 MiB inbound WebSocket message limit; larger
 client messages require changing the server's WebSocket configuration.
 
+### Multiple model backends
+
+The default setup uses just `GUFO_BASE_URL`; no model-config controller or
+projection listener is required. To route several servers through the same
+client-facing URL, set additional backend URLs in your environment:
+
+```dotenv
+GUFO_BASE_URL=http://127.0.0.1:8080
+GUFO_EXTRA_BACKENDS=http://127.0.0.1:8083,http://127.0.0.1:8084
+```
+
+Use HTTP(S) base URLs without `/v1`. Each backend advertises its model IDs through
+`/v1/models`; the dashboard merges these listings and selects the backend using
+the request's JSON `model` field, including endpoints that do not produce stats.
+Client credentials and unrecorded request bodies pass through unchanged. Missing
+or unknown models, non-JSON bodies, and WebSocket connections use the primary
+backend: the first configured backend whose model listing responds. Give models
+unique IDs; if several backends advertise the same ID, the first one wins.
+
+The dashboard polls all backends for counters and live processing/queue counts.
+When several models are serving, request analysis defaults to **All models**.
+Select a model for its performance cards; the live panel shows each serving
+engine separately. Explicit filter selections are preserved while the page is
+open. Unattributed-token estimates are unavailable with multiple backends because
+each engine has independent counter resets.
+
+Both plain and projection listeners use the same backend registry. Each projected
+model needs its matching projection vector loaded on its backend. For Chat
+Completions on the projection port, aliases are normalized once, so
+served IDs can themselves end in `-projection`. Unrecorded endpoints are
+forwarded unchanged: send their served IDs through the plain listener.
+Model-config switching is a separate, optional [controller capability](docs/context-control.md#model-configurations);
+routing multiple backends does not require a restart adapter.
+
 ### Projection port
 
 > **Experimental.** Runtime residual projection (`--projection-vector`,
@@ -148,7 +182,9 @@ still opts out. While `PROJECTION_PORT` is set, the main port adds
 `"projection": false` to such requests instead, so a Gufo started with
 `--projection-default-on` cannot steer them and the two ports stay a clean A/B;
 an explicit `"projection": true` on the main port is still honored. Without
-`PROJECTION_PORT` the main port forwards bodies untouched. Both ports share the configured Gufo backends, and requests on both are recorded. Gufo reads the field only on Chat Completions, so the projection
+`PROJECTION_PORT` the main port forwards bodies untouched. Both ports share the
+configured Gufo backends, and requests on both are recorded. Gufo reads the field
+only on Chat Completions, so the projection
 port answers Responses, Messages, Completions and `/completion` requests with
 `400 projection_unsupported_endpoint` instead of running them unsteered, and
 closes WebSocket proxy connections. Other routes, such as `/v1/models`, and the
@@ -260,17 +296,3 @@ checks the exported dependency pins, and builds the Docker image.
 
 [MIT](LICENSE). The bundled Chart.js distribution has its own
 [MIT license notice](app/static/vendor/LICENSE.chartjs.md).
-
-### Multiple model backends
-
-Set `GUFO_EXTRA_BACKENDS` to comma-separated Gufo URLs in addition to
-`GUFO_BASE_URL`. The dashboard merges their model listings and routes requests
-by model ID. Both plain and projection listeners use the same backend registry.
-Each projected model needs its own backend with its matching projection vector.
-
-When several models are serving, the page defaults to **All models**, so traffic
-on a second backend is visible. Select a model to see its performance cards and
-prefill/decode rates; the live panel shows each serving engine separately. Explicit
-filter selections are preserved while the page is open. All backends are polled
-for counters and live processing/queue counts. Unattributed-token estimates are
-unavailable in this mode because each engine has independent counter resets.

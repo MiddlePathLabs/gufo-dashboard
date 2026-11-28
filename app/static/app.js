@@ -412,7 +412,9 @@
   function renderConfigControls(info) {
     const configs = (Array.isArray(info.configs) ? info.configs : []).filter((c) => typeof c?.name === "string");
     $("config-block").hidden = !configs.length;
-    if (!configs.length) return true;
+    const contextual = info.context_control !== false;
+    $("context-block").hidden = !contextual;
+    if (!configs.length) return contextual;
     const busy = !!info.switching || state.contextRequesting;
     const running = configs.find((c) => c.name === info.config);
     $("config-current").textContent = busy ? "Switching…" : running ? running.label : "No config running";
@@ -429,9 +431,6 @@
     $("config-apply").disabled = busy || choice === info.config;
     const models = (state.models || []).map((m) => m.id).filter(Boolean);
     $("config-models").textContent = models.length ? `Serving: ${models.join(", ")}` : "";
-    // Context and sessions restart the first config's server only.
-    const contextual = !info.config || info.config === configs[0].name;
-    $("context-block").hidden = !contextual;
     return contextual;
   }
 
@@ -445,7 +444,7 @@
     }
     const current = info.context_tokens;
     const counts = (Array.isArray(info.session_profiles) ? info.session_profiles : []).filter((n) => isNum(n) && n > 0);
-    const hasSessions = counts.length > 0;
+    const hasSessions = counts.length > 0 && info.session_control !== false;
     const running = hasSessions && isNum(info.sessions) ? ` · ${sessionsLabel(info.sessions)}` : "";
     const label = contextLabel(current) + running;
     const ready = state.status?.online && state.status?.context_length === current;

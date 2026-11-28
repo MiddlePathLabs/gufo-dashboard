@@ -271,9 +271,12 @@ def timeseries(
     if bucket != "auto" and int(bucket) < 1000:
         raise HTTPException(422, "bucket must be at least 1000 milliseconds")
     with _read(request) as conn:
-        return stats.timeseries(
-            conn, range, _model(model), now_ms(), bucket, window=_window(start_ms, end_ms)
-        )
+        try:
+            return stats.timeseries(
+                conn, range, _model(model), now_ms(), bucket, window=_window(start_ms, end_ms)
+            )
+        except stats.TooManyBuckets as exc:
+            raise HTTPException(422, str(exc)) from None
 
 
 @router.get("/diagnostic-requests")

@@ -22,7 +22,8 @@ Model configs are optional too. With ``--configs`` the driver also answers
 name, empty when none) and ``load NAME`` (stop the running servers, start that
 config's). ``/state`` then reports ``config`` and ``configs`` and ``POST
 /load`` with ``{"config": NAME}`` switches; a load and a context switch never
-run at once.
+run at once. The optional ``capabilities`` action returns the active config's
+``{"context": bool, "sessions": bool}``; legacy drivers fall back to ``state``.
 """
 
 from __future__ import annotations
@@ -123,6 +124,25 @@ def current_context(driver: Path) -> int | None:
     return current_state(driver)[0]
 
 
+def current_capabilities(driver: Path, state: tuple[int | None, int | None]) -> dict[str, bool]:
+    """Optional per-config driver capabilities, with a legacy state fallback."""
+    # Missing state can mean the server is stopped, not that switching is
+    # unsupported. Only an explicit capability disables context control.
+    fallback = {"context": True, "sessions": state[1] is not None}
+    try:
+        result = subprocess.run(
+            [str(driver), "capabilities"], capture_output=True, text=True, timeout=5, check=False
+        )
+        body = json.loads(result.stdout) if result.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return fallback
+    if not isinstance(body, dict):
+        return fallback
+    return {
+        key: body[key] if type(body.get(key)) is bool else value for key, value in fallback.items()
+    }
+
+
 def read_memory(driver: Path) -> dict[str, Any] | None:
     """The driver's last-start memory report, or None when it has none."""
     try:
@@ -137,6 +157,9 @@ def read_memory(driver: Path) -> dict[str, Any] | None:
     keys = ("context_tokens", "sessions", "per_session_bytes", "capacity_bytes")
     if any(type(report.get(k)) is not int or report[k] <= 0 for k in keys):
         return None
+    identity = report.get("identity")
+    if identity is not None and (not isinstance(identity, str) or not 0 < len(identity) <= 128):
+        report.pop("identity", None)
     return report
 
 
@@ -155,12 +178,18 @@ class MemoryModel:
         self.points: dict[int, int] = {}  # context -> per-session bytes
         self.loaded: set[tuple[int, int]] = set()
         self.refused: set[tuple[int, int]] = set()
+        self.namespace: str | None = None
+        self.identity: str | None = None
+        self._legacy_namespace = False
         if path is not None and path.is_file():
             # A damaged file only costs the measurements: start over.
             with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
                 self._load(json.loads(path.read_text()))
 
     def _load(self, data: dict[str, Any]) -> None:
+        self._legacy_namespace = "namespace" not in data
+        self.namespace = data.get("namespace")
+        self.identity = data.get("identity")
         capacity = data.get("capacity_bytes")
         self.capacity = capacity if type(capacity) is int and capacity > 0 else None
         self.points = {int(k): int(v) for k, v in data.get("per_session_bytes", {}).items()}
@@ -171,6 +200,8 @@ class MemoryModel:
         if self.path is None:
             return
         data = {
+            "namespace": self.namespace,
+            "identity": self.identity,
             "capacity_bytes": self.capacity,
             "per_session_bytes": {str(k): v for k, v in sorted(self.points.items())},
             "loaded": sorted(self.loaded),
@@ -183,11 +214,46 @@ class MemoryModel:
         except OSError:
             pass
 
+    def _reset(self) -> None:
+        self.capacity = None
+        self.points.clear()
+        self.loaded.clear()
+        self.refused.clear()
+        self.identity = None
+
+    def select_namespace(self, namespace: str | None) -> None:
+        if namespace != self.namespace:
+            # Adopt the first known config for pre-namespace persisted files.
+            # Later actual config changes still invalidate the measurements.
+            if not (self._legacy_namespace and self.namespace is None and namespace is not None):
+                self._reset()
+            self._legacy_namespace = False
+            self.namespace = namespace
+            self._save()
+
     def ingest(self, report: dict[str, Any]) -> None:
         pair = (report["context_tokens"], report["sessions"])
-        self.points[pair[0]] = report["per_session_bytes"]
-        self.capacity = report["capacity_bytes"]
-        if report["outcome"] == "loaded":
+        identity = report.get("identity") or self.identity
+        loaded = report["outcome"] == "loaded"
+        if (
+            identity != self.identity
+            or (loaded and self.capacity is not None and self.capacity != report["capacity_bytes"])
+            or (
+                loaded
+                and pair[0] in self.points
+                and self.points[pair[0]] != report["per_session_bytes"]
+            )
+        ):
+            self._reset()
+        self.identity = identity
+        # Refusal figures describe a failed attempt, not a new loaded memory
+        # budget. Preserve successful measurements when those figures drift.
+        if loaded or self.capacity is None:
+            self.points[pair[0]] = report["per_session_bytes"]
+            self.capacity = report["capacity_bytes"]
+        elif report["capacity_bytes"] == self.capacity:
+            self.points.setdefault(pair[0], report["per_session_bytes"])
+        if loaded:
             self.loaded.add(pair)
             self.refused.discard(pair)
         else:
@@ -257,7 +323,7 @@ class MemoryModel:
 def create_handler(
     driver: Path,
     profiles: tuple[int, ...],
-    switch_timeout: float = 600.0,
+    switch_timeout: float = 1200.0,
     state_ttl: float = 2.0,
     yarn_profile: int | None = None,
     session_profiles: tuple[int, ...] = (),
@@ -266,10 +332,17 @@ def create_handler(
 ) -> type[BaseHTTPRequestHandler]:
     switch_lock = threading.Lock()
     cache_lock = threading.Lock()
-    cache: dict[str, Any] = {"at": None, "value": (None, None), "config": None}
+    cache: dict[str, Any] = {
+        "at": None,
+        "value": (None, None),
+        "config": None,
+        "capabilities": {"context": True, "sessions": bool(session_profiles)},
+    }
     config_names = {c["name"] for c in configs}
     status: dict[str, str | None] = {"last_error": None}
     model = memory if memory is not None else MemoryModel()
+    if not configs:
+        model.select_namespace(None)
     memory_seen: dict[str, Any] = {"at": None, "key": None}
 
     def refresh_memory(state: tuple[int | None, int | None]) -> None:
@@ -296,16 +369,22 @@ def create_handler(
                 cache["value"] = current_state(driver)
                 if configs:
                     cache["config"] = current_config(driver)
+                    cache["capabilities"] = current_capabilities(driver, cache["value"])
+                    if (
+                        cache["config"] is not None
+                        and cache["config"] != model.namespace
+                        and not switch_lock.locked()
+                    ):
+                        model.select_namespace(cache["config"])
+                        memory_seen.update(at=None, key=None)
                 cache["at"] = now
-                if session_profiles and not switch_lock.locked():
+                if (
+                    session_profiles
+                    and not switch_lock.locked()
+                    and (not configs or cache["config"] is not None)
+                ):
                     refresh_memory(cache["value"])
             value: tuple[int | None, int | None] = cache["value"]
-            return value
-
-    def cached_config() -> str | None:
-        cached_state()
-        with cache_lock:
-            value: str | None = cache["config"]
             return value
 
     def invalidate() -> None:
@@ -368,13 +447,20 @@ def create_handler(
                 "switching": switching,
                 "last_error": None if switching else status["last_error"],
             }
-            if session_profiles:
-                body["sessions"] = sessions
-                body["session_profiles"] = session_profiles
-                body.update(model.describe(profiles, session_profiles))
-            if configs:
-                body["config"] = cached_config()
-                body["configs"] = list(configs)
+            with cache_lock:
+                if session_profiles:
+                    body["sessions"] = sessions
+                    body["session_profiles"] = session_profiles
+                    body.update(model.describe(profiles, session_profiles))
+                if configs:
+                    body["config"] = cache["config"]
+                    body["configs"] = list(configs)
+                    body["context_control"] = cache["capabilities"]["context"]
+                    body["session_control"] = (
+                        body["context_control"]
+                        and bool(session_profiles)
+                        and cache["capabilities"]["sessions"]
+                    )
             self._json(200, body)
 
         def _load(self, payload: dict[str, Any]) -> None:
@@ -414,10 +500,13 @@ def create_handler(
             if self.path == "/load":
                 self._load(payload)
                 return
-            if configs and cached_config() not in (None, configs[0]["name"]):
+            state = cached_state()
+            with cache_lock:
+                capabilities = cache["capabilities"].copy()
+            if configs and not capabilities["context"]:
                 self._json(
                     409,
-                    {"detail": "context and sessions apply to the first config; load it first"},
+                    {"detail": "the running config does not support context switching"},
                 )
                 return
             value = payload.get("context_tokens")
@@ -425,20 +514,25 @@ def create_handler(
                 self._json(422, {"detail": "unsupported context profile"})
                 return
             sessions = payload.get("sessions")
-            if not session_profiles:
+            supports_sessions = bool(session_profiles) and (not configs or capabilities["sessions"])
+            if not supports_sessions:
                 if sessions is not None:
                     self._json(422, {"detail": "session control is not configured"})
                     return
             elif sessions is None:
-                sessions = cached_state()[1] or session_profiles[0]
-            if session_profiles and (type(sessions) is not int or sessions not in session_profiles):
+                sessions = state[1] or session_profiles[0]
+            if supports_sessions and (
+                type(sessions) is not int or sessions not in session_profiles
+            ):
                 self._json(422, {"detail": "unsupported session count"})
                 return
-            if (
-                session_profiles
-                and type(sessions) is int
-                and model.verdict(value, sessions) == "refused"
-            ):
+            if session_profiles and sessions is None:
+                # Hiding session changes does not change the driver's N S
+                # protocol: retain the running count (or configured default).
+                sessions = state[1] or session_profiles[0]
+            with cache_lock:
+                refused = type(sessions) is int and model.verdict(value, sessions) == "refused"
+            if session_profiles and refused:
                 what = "1 session does" if sessions == 1 else f"{sessions} sessions do"
                 detail = what.replace(" do", f" at {label(value)} do", 1)
                 self._json(422, {"detail": f"{detail} not fit in GPU memory"})
@@ -447,13 +541,13 @@ def create_handler(
                 self._json(409, {"detail": "context switch already running"})
                 return
             running_context, running_sessions = current_state(driver)
-            if running_context == value and (not session_profiles or running_sessions == sessions):
+            if running_context == value and (not supports_sessions or running_sessions == sessions):
                 switch_lock.release()
                 self._json(
                     200,
                     {
                         "context_tokens": value,
-                        **({"sessions": sessions} if session_profiles else {}),
+                        **({"sessions": sessions} if supports_sessions else {}),
                         "restarted": False,
                     },
                 )
@@ -465,7 +559,7 @@ def create_handler(
                 202,
                 {
                     "context_tokens": value,
-                    **({"sessions": sessions} if session_profiles else {}),
+                    **({"sessions": sessions} if supports_sessions else {}),
                     "switching": True,
                 },
             )

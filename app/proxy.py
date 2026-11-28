@@ -6,6 +6,7 @@ import contextlib
 import itertools
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
@@ -287,7 +288,7 @@ class Proxy:
         )
         req_headers.append(("accept-encoding", "identity"))
         url = httpx.URL(
-            self._base_for(path, info, projection_port) + path,
+            self._base_for(path, info, projection_port, forward_body) + path,
             query=request.url.query.encode("latin-1"),
         )
         upstream_req = self.client.build_request(
@@ -392,15 +393,30 @@ class Proxy:
         scope.setdefault("state", {})["gufo_log"] = {"status": resp.status_code, "route": path}
         await _send_simple(send, resp.status_code, headers, content)
 
-    def _base_for(self, path: str, info: extract.RequestInfo | None, projection_port: bool) -> str:
+    def _base_for(
+        self, path: str, info: extract.RequestInfo | None, projection_port: bool, body: bytes = b""
+    ) -> str:
         """The backend serving the request's model (the only one, usually)."""
         if self.backends is None:
             return self.base_url
         model = info.model if info is not None else None
+        # Recorded requests have already been parsed; projection-port Chat
+        # Completions aliases are normalized there. Inspect unrecorded objects here;
+        # binary uploads and recorded parse failures stay on the primary.
+        if (
+            info is None
+            and body
+            and len(body) <= self.max_inspect
+            and re.match(rb"[ \t\r\n]*\{", body)
+        ):
+            with contextlib.suppress(ValueError, RecursionError):
+                obj = extract.loads_strict(body)
+                if isinstance(obj, dict) and isinstance(obj.get("model"), str):
+                    model = obj["model"]
         if model is None and path.startswith("/v1/models/"):
             model = path[len("/v1/models/") :]
-        if model is not None and projection_port:
-            model = extract.strip_model_suffix(model, self.model_suffix)
+            if projection_port:
+                model = extract.strip_model_suffix(model, self.model_suffix)
         return self.backends.route(model)
 
     async def _merged_models(self, scope: Scope, send: Send, suffix: str) -> None:

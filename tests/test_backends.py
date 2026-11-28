@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
+from app import extract
 from scripts.context_controller import create_handler, list_configs
 
 from .conftest import make_dash, make_projection_dash
@@ -46,6 +48,7 @@ class _Model(BaseHTTPRequestHandler):
         self._send(
             {
                 "server": self.model,
+                "received": body,
                 "model": body.get("model"),
                 "projection": body.get("projection"),
                 "choices": [{"message": {"role": "assistant", "content": "ok"}}],
@@ -108,6 +111,8 @@ def test_single_backend_does_not_merge(tmp_path: Path) -> None:
         assert dash.ctx.proxy.backends is None
         with dash.client() as c:
             assert [m["id"] for m in c.get("/v1/models").json()["data"]] == ["only"]
+            assert _chat(c, "only")["projection"] is None
+            assert c.get("/api/context-profile").json() == {"available": False}
     finally:
         dash.server.stop()
         a.shutdown()
@@ -124,6 +129,7 @@ def test_controller_loads_configs_and_guards_context(tmp_path: Path) -> None:
         "a = sys.argv[1]\n"
         "if a == 'state': print(131072, 1) if cur.read_text() == 'first' else sys.exit(1)\n"
         "elif a == 'configs': print('first\\tFirst model'); print('dual\\tTwo models')\n"
+        "elif a == 'capabilities': print('{\"context\":true}' if cur.read_text() == 'first' else '{\"context\":false}')\n"
         "elif a == 'config': print(cur.read_text())\n"
         "elif a == 'load': cur.write_text(sys.argv[2])\n"
         "elif a == 'memory': print('{}')\n"
@@ -159,5 +165,98 @@ def test_controller_loads_configs_and_guards_context(tmp_path: Path) -> None:
             assert state["context_tokens"] is None
             r = c.post("/switch", json={"context_tokens": 65536, "sessions": 1})
             assert r.status_code == 409
+            assert state["context_control"] is False
     finally:
         server.shutdown()
+
+
+def test_projection_suffix_is_normalized_once_and_other_json_routes_by_model(
+    tmp_path: Path,
+) -> None:
+    a, url_a = _model_server("primary")
+    b, url_b = _model_server("custom-projection")
+    dash = make_projection_dash(tmp_path, url_a, gufo_extra_backends=(url_b,))
+    try:
+        port = dash.settings.projection_port
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=30) as p:
+            assert [m["id"] for m in p.get("/v1/models").json()["data"]] == [
+                "primary-projection",
+                "custom-projection-projection",
+            ]
+            steered = _chat(p, "custom-projection-projection")
+            assert steered["server"] == "custom-projection"
+            assert steered["model"] == "custom-projection"
+            assert steered["projection"] is True
+        with dash.client() as c:
+            # Unrecorded JSON endpoints still route, without adding stats rows.
+            for path in ("/v1/embeddings", "/tokenize", "/custom/api"):
+                payload = {"model": "custom-projection", "input": "hi", "dimensions": 256}
+                response = c.post(path, json=payload)
+                assert response.status_code == 200
+                assert response.json()["server"] == "custom-projection"
+                assert response.json()["model"] == "custom-projection"
+                assert response.json()["projection"] is None
+                assert response.json()["received"] == payload
+            assert _chat(c, "custom-projection")["server"] == "custom-projection"
+        rows = dash.wait_rows(2)
+        assert len(rows) == 2
+        assert all(r["model"] == "custom-projection" for r in rows)
+    finally:
+        dash.server.stop()
+        a.shutdown()
+        b.shutdown()
+
+
+def test_uninspectable_bodies_pass_through_without_a_dashboard_500(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    received: list[bytes] = []
+
+    class Raw(_Model):
+        model = "primary"
+
+        def do_POST(self) -> None:
+            received.append(self.rfile.read(int(self.headers["Content-Length"])))
+            self._send({"server": self.model})
+
+    a = ThreadingHTTPServer(("127.0.0.1", 0), Raw)
+    threading.Thread(target=a.serve_forever, daemon=True).start()
+    b, url_b = _model_server("other")
+    dash = make_projection_dash(
+        tmp_path, f"http://127.0.0.1:{a.server_port}", gufo_extra_backends=(url_b,)
+    )
+    try:
+        with dash.client() as c:
+            deep = b'{"nest":' + b"[" * 20000 + b"0" + b"]" * 20000 + b"}"
+            for endpoint in ("/v1/embeddings", "/v1/chat/completions"):
+                assert (
+                    c.post(
+                        endpoint, content=deep, headers={"Content-Type": "application/json"}
+                    ).status_code
+                    == 200
+                )
+                assert received[-1] == deep
+            binary = b"--multipart-boundary\r\n" + b"x" * 1024 * 1024
+            parse = extract.loads_strict
+
+            def reject_binary_decode(data: bytes | str) -> object:
+                if isinstance(data, bytes) and data.startswith(b"--multipart-boundary"):
+                    raise AssertionError("binary upload must not enter the JSON decoder")
+                return parse(data)
+
+            monkeypatch.setattr(extract, "loads_strict", reject_binary_decode)
+            assert (
+                c.post(
+                    "/v1/audio/transcriptions",
+                    content=binary,
+                    headers={"Content-Type": "multipart/form-data; boundary=multipart-boundary"},
+                ).status_code
+                == 200
+            )
+            assert received[-1] == binary
+    finally:
+        dash.server.stop()
+        a.shutdown()
+        a.server_close()
+        b.shutdown()
+        b.server_close()

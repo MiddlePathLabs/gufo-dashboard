@@ -95,6 +95,7 @@ must be 3.12 or later. CI exercises 3.12, 3.13, and 3.14.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `GUFO_BASE_URL` | `http://127.0.0.1:8080` | HTTP(S) upstream base URL, without `/v1`; WebSocket connections derive WS(S) from it |
+| `GUFO_EXTRA_BACKENDS` | Empty | Optional comma-separated additional HTTP(S) backend URLs, without `/v1`. Empty keeps the single-backend setup; see [multiple model backends](../README.md#multiple-model-backends) |
 | `GUFO_API_KEY` | Empty | Bearer token for the dashboard's own status polls only |
 | `GUFO_CONTROL_URL` | Empty | Optional loopback address of an external [context controller](context-control.md); enables the context-size dropdown. Requires host networking; not available with the bridge-network setup |
 | `DATABASE_PATH` | `./data/gufo-dashboard.sqlite` | SQLite path; Docker sets `/data/gufo-dashboard.sqlite` |
@@ -122,6 +123,12 @@ with an error naming the variable. `enable_poller` and the body inspection limit
 
 `GUFO_API_KEY` does not authenticate dashboard users and is not injected into
 proxied requests. Each client must send whatever credentials Gufo requires.
+With multiple backends, the same polling key is used for every backend; per-backend
+polling keys are not currently supported. The primary is the first configured
+backend with a successful `/v1/models` response. JSON request routing inspects
+bodies up to the configured inspection limit (64 MiB by default); larger or
+non-JSON requests and WebSocket connections use that primary. Only the documented
+generation endpoints produce request statistics.
 
 ## Named hosts and log rotation
 
