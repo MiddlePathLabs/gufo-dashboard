@@ -17,6 +17,7 @@ from starlette.requests import Request
 from starlette.types import Receive, Scope, Send
 
 from . import extract
+from .backends import Backends
 from .content import ContentCapture
 from .db import StatsWriter, now_ms
 from .sse import SSEParser, parse_remainder
@@ -197,8 +198,10 @@ class Proxy:
         content_max_bytes: int = 64 * 1024,
         projection_model_suffix: str = "",
         force_plain_projection_off: bool = False,
+        backends: Backends | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
+        self.backends = backends if backends is not None and backends.multi else None
         self.client = client
         self.writer = writer
         self.inflight = inflight
@@ -224,6 +227,9 @@ class Proxy:
             and (path == "/v1/models" or path.startswith("/v1/models/"))
         ):
             await self._aliased_models(request, scope, send)
+            return
+        if self.backends is not None and request.method == "GET" and path == "/v1/models":
+            await self._merged_models(scope, send, "")
             return
         if projection_port and kind is not None and kind not in extract.PROJECTABLE:
             # Gufo ignores the field here: refuse rather than run unsteered.
@@ -280,7 +286,10 @@ class Proxy:
             extra_drop=("host", "content-length", "accept-encoding"),
         )
         req_headers.append(("accept-encoding", "identity"))
-        url = httpx.URL(self.base_url + path, query=request.url.query.encode("latin-1"))
+        url = httpx.URL(
+            self._base_for(path, info, projection_port) + path,
+            query=request.url.query.encode("latin-1"),
+        )
         upstream_req = self.client.build_request(
             request.method, url, headers=req_headers, content=forward_body
         )
@@ -342,15 +351,21 @@ class Proxy:
         naming the alias are forwarded under the served id (analyze_request).
         """
         path = request.url.path
+        base = self.base_url
         if path.startswith("/v1/models/"):
             served = extract.strip_model_suffix(path[len("/v1/models/") :], self.model_suffix)
             path = "/v1/models/" + served
+            if self.backends is not None:
+                base = self.backends.route(served)
+        elif self.backends is not None:
+            await self._merged_models(scope, send, self.model_suffix)
+            return
         req_headers = filter_headers(
             [(k.decode("latin-1"), v.decode("latin-1")) for k, v in request.headers.raw],
             extra_drop=("host", "content-length", "accept-encoding"),
         )
         req_headers.append(("accept-encoding", "identity"))
-        url = httpx.URL(self.base_url + path, query=request.url.query.encode("latin-1"))
+        url = httpx.URL(base + path, query=request.url.query.encode("latin-1"))
         try:
             resp = await self.client.get(url, headers=req_headers)
         except httpx.HTTPError:
@@ -376,6 +391,42 @@ class Proxy:
         headers.append((b"content-length", str(len(content)).encode()))
         scope.setdefault("state", {})["gufo_log"] = {"status": resp.status_code, "route": path}
         await _send_simple(send, resp.status_code, headers, content)
+
+    def _base_for(self, path: str, info: extract.RequestInfo | None, projection_port: bool) -> str:
+        """The backend serving the request's model (the only one, usually)."""
+        if self.backends is None:
+            return self.base_url
+        model = info.model if info is not None else None
+        if model is None and path.startswith("/v1/models/"):
+            model = path[len("/v1/models/") :]
+        if model is not None and projection_port:
+            model = extract.strip_model_suffix(model, self.model_suffix)
+        return self.backends.route(model)
+
+    async def _merged_models(self, scope: Scope, send: Send, suffix: str) -> None:
+        """/v1/models over every online backend (ids suffixed on the projection port)."""
+        assert self.backends is not None
+        listing = self.backends.merged_models()
+        if suffix:
+            for item in listing["data"]:
+                item["id"] += suffix
+        status = 200 if listing["data"] or self.backends.online else 502
+        if status == 502:
+            await _send_simple(
+                send, *json_error(502, "Gufo upstream unreachable", "upstream_unreachable")
+            )
+        else:
+            content = json.dumps(listing, ensure_ascii=False, separators=(",", ":")).encode()
+            await _send_simple(
+                send,
+                200,
+                [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(content)).encode()),
+                ],
+                content,
+            )
+        scope.setdefault("state", {})["gufo_log"] = {"status": status, "route": "/v1/models"}
 
     def _extraction_error(self, exc: BaseException) -> None:
         self.writer.counters.stats_extraction_errors += 1

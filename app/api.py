@@ -131,6 +131,32 @@ async def switch_context_profile(request: Request, payload: ClearBody) -> dict[s
     return result if isinstance(result, dict) else {"context_tokens": value}
 
 
+@router.post("/model-config")
+async def load_model_config(request: Request, payload: ClearBody) -> dict[str, Any]:
+    """Load another model config (which Gufo servers are resident)."""
+    ctx = _ctx(request)
+    if not ctx.settings.gufo_control_url:
+        raise HTTPException(404, "context control is not configured")
+    name = payload.get("config") if isinstance(payload, dict) else None
+    if not isinstance(name, str) or not 0 < len(name) <= 64:
+        raise HTTPException(422, "config must be one of the controller's configs")
+    try:
+        response = await ctx.client.post(
+            ctx.settings.gufo_control_url + "/load", json={"config": name}, timeout=10.0
+        )
+    except httpx.HTTPError:
+        raise HTTPException(503, "context controller is unavailable") from None
+    if not response.is_success:
+        detail = _controller_detail(response, "config load failed")
+        code = response.status_code if response.status_code in _CONTROLLER_PASSTHROUGH else 502
+        raise HTTPException(code, detail)
+    try:
+        result = response.json()
+    except ValueError:
+        result = None
+    return result if isinstance(result, dict) else {"config": name}
+
+
 @router.get("/status")
 def status(request: Request) -> dict[str, Any]:
     ctx = _ctx(request)

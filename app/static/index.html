@@ -81,6 +81,15 @@
         </div>
         <p class="note">Engine-wide gauges include traffic sent directly to Gufo.</p>
         <div id="context-controls" class="context-controls" hidden>
+          <div id="config-block" hidden>
+            <div class="context-head"><strong>Model config</strong><span id="config-current" class="muted">Checking…</span></div>
+            <div class="context-options">
+              <label class="select"><span>Load</span><select id="config-select"></select></label>
+              <button id="config-apply" type="button" class="btn">Load config</button>
+            </div>
+            <p id="config-models" class="note"></p>
+          </div>
+          <div id="context-block">
           <div class="context-head"><strong>Context size</strong><span id="context-current" class="muted">Checking…</span></div>
           <div class="context-options">
             <label class="select"><span>Restart with</span><select id="context-select"></select></label>
@@ -88,6 +97,7 @@
             <button id="context-apply" type="button" class="btn">Restart Gufo</button>
           </div>
           <p id="context-fit" class="note context-fit" hidden></p>
+          </div>
           <p id="context-feedback" class="note" role="status">Switching reloads Gufo; dashboard history remains.</p>
         </div>
       </section>
@@ -278,6 +288,8 @@
 
 <dialog id="help-dialog"><form method="dialog"><div class="panel-head"><h2 id="help-heading">Metric help</h2><button class="btn" value="close" aria-label="Close help">Close</button></div><p id="help-body"></p></form></dialog>
 <dialog id="context-dialog"><form method="dialog"><h3 id="context-dialog-title">Switch context?</h3><p id="context-dialog-body">Gufo will restart and reload the model. Active requests will stop. The dashboard and its history will stay available.</p><div class="dialog-actions"><button class="btn" value="cancel">Cancel</button><button class="btn" value="switch">Restart Gufo</button></div></form></dialog>
+
+<dialog id="config-dialog"><form method="dialog"><h3 id="config-dialog-title">Load config?</h3><p id="config-dialog-body">The running Gufo servers will stop and the config's servers will load. Active requests will stop. The dashboard and its history will stay available.</p><div class="dialog-actions"><button class="btn" value="cancel">Cancel</button><button class="btn" value="load">Load config</button></div></form></dialog>
 
 <dialog id="content-clear-dialog">
   <form method="dialog">

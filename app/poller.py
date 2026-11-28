@@ -42,8 +42,11 @@ class Poller:
         inflight_count: Callable[[], int],
         interval: float,
         api_key: str = "",
+        base_url_fn: Callable[[], str] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
+        # Several backends: follow the primary (Backends.primary).
+        self.base_url_fn = base_url_fn
         self.client = client
         self.writer = writer
         self.inflight_count = inflight_count
@@ -101,7 +104,8 @@ class Poller:
 
     async def _get(self, path: str) -> httpx.Response | None:
         try:
-            return await self.client.get(self.base_url + path, headers=self.headers, timeout=5.0)
+            base = self.base_url_fn() if self.base_url_fn is not None else self.base_url
+            return await self.client.get(base + path, headers=self.headers, timeout=5.0)
         except httpx.HTTPError as exc:
             self.last_error = type(exc).__name__
             return None

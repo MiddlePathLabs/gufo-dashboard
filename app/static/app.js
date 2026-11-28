@@ -35,6 +35,8 @@
     contextError: "",
     contextChoice: null,
     sessionsChoice: null, // session count picked; null = follow the running count // size picked in the dropdown; null = follow the running size
+    configChoice: null, // model config picked; null = follow the running one
+    models: [],
   };
 
   // ------------------------------------------------------------------ utils
@@ -393,10 +395,40 @@
     if (verdict === "refused") return `${sessionsLabel(sessions)} at ${ctx} won't fit in GPU memory; Gufo would not start.`;
     return "Memory use is not measured yet; Gufo reports it after it loads.";
   }
+  function renderConfigControls(info) {
+    const configs = (Array.isArray(info.configs) ? info.configs : []).filter((c) => typeof c?.name === "string");
+    $("config-block").hidden = !configs.length;
+    if (!configs.length) return true;
+    const busy = !!info.switching || state.contextRequesting;
+    const running = configs.find((c) => c.name === info.config);
+    $("config-current").textContent = busy ? "Switching…" : running ? running.label : "No config running";
+    const select = $("config-select");
+    const key = configs.map((c) => `${c.name}=${c.label}`).join("|");
+    if (select.dataset.key !== key) {
+      select.dataset.key = key;
+      select.replaceChildren(...configs.map((c) => new Option(c.label, c.name)));
+    }
+    if (!configs.some((c) => c.name === state.configChoice)) state.configChoice = null;
+    const choice = state.configChoice ?? info.config ?? configs[0].name;
+    select.value = choice;
+    select.disabled = busy;
+    $("config-apply").disabled = busy || choice === info.config;
+    const models = (state.models || []).map((m) => m.id).filter(Boolean);
+    $("config-models").textContent = models.length ? `Serving: ${models.join(", ")}` : "";
+    // Context and sessions restart the first config's server only.
+    const contextual = !info.config || info.config === configs[0].name;
+    $("context-block").hidden = !contextual;
+    return contextual;
+  }
+
   function renderContextControls() {
     const info = state.contextInfo;
     $("context-controls").hidden = !info?.available;
     if (!info?.available) return;
+    if (!renderConfigControls(info)) {
+      $("context-feedback").textContent = state.contextError || info.last_error || "Loading a config stops the running servers; dashboard history remains.";
+      return;
+    }
     const current = info.context_tokens;
     const counts = (Array.isArray(info.session_profiles) ? info.session_profiles : []).filter((n) => isNum(n) && n > 0);
     const hasSessions = counts.length > 0;
@@ -450,12 +482,55 @@
   async function refreshContext() {
     try {
       state.contextInfo = await api("/api/context-profile");
+      if (state.contextInfo?.configs) {
+        const listing = await fetch("/v1/models").then((r) => (r.ok ? r.json() : null)).catch(() => null);
+        state.models = Array.isArray(listing?.data) ? listing.data : [];
+      }
       if (state.contextError === "Context control is unavailable.") state.contextError = "";
     } catch {
       state.contextError = "Context control is unavailable.";
     }
     renderContextControls();
   }
+
+  let requestedConfig = null;
+  $("config-select").addEventListener("change", () => {
+    state.configChoice = $("config-select").value;
+    renderContextControls();
+  });
+  $("config-apply").addEventListener("click", () => {
+    const info = state.contextInfo;
+    const name = $("config-select").value;
+    if (!name || name === info?.config || state.contextRequesting || info?.switching) return;
+    requestedConfig = name;
+    const label = (info.configs || []).find((c) => c.name === name)?.label || name;
+    $("config-dialog-title").textContent = `Load ${label}?`;
+    $("config-dialog").returnValue = "";
+    $("config-dialog").showModal();
+  });
+  $("config-dialog").addEventListener("close", async () => {
+    if ($("config-dialog").returnValue !== "load" || !requestedConfig) return;
+    const name = requestedConfig;
+    requestedConfig = null;
+    state.contextRequesting = true;
+    state.contextError = "";
+    renderContextControls();
+    try {
+      const response = await fetch("/api/model-config", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ config: name }),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(body.detail || `HTTP ${response.status}`);
+      state.configChoice = null;
+      await refreshStatus();
+    } catch (error) {
+      state.contextError = `Load failed: ${error.message}`;
+    } finally {
+      state.contextRequesting = false;
+      await refreshContext();
+    }
+  });
 
   let requestedContext = null;
   $("context-select").addEventListener("change", () => {

@@ -16,6 +16,13 @@ admits them: ``fits`` (each session holds its full context), ``shared`` (the
 sessions share their K/V memory, so long requests may wait), ``refused`` (Gufo
 would not start) or ``unknown`` (nothing measured yet). Refused pairs are
 rejected.
+
+Model configs are optional too. With ``--configs`` the driver also answers
+``configs`` (``NAME<TAB>LABEL`` per line), ``config`` (the running config's
+name, empty when none) and ``load NAME`` (stop the running servers, start that
+config's). ``/state`` then reports ``config`` and ``configs`` and ``POST
+/load`` with ``{"config": NAME}`` switches; a load and a context switch never
+run at once.
 """
 
 from __future__ import annotations
@@ -80,6 +87,36 @@ def current_state(driver: Path) -> tuple[int | None, int | None]:
     context = fields[0] if fields and fields[0] > 0 else None
     sessions = fields[1] if context and len(fields) > 1 and fields[1] > 0 else None
     return context, sessions
+
+
+def list_configs(driver: Path) -> tuple[dict[str, str], ...]:
+    """The driver's configs as ``{"name", "label"}``, in its order."""
+    try:
+        result = subprocess.run(
+            [str(driver), "configs"], capture_output=True, text=True, timeout=10, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ()
+    if result.returncode:
+        return ()
+    out = []
+    for line in result.stdout.splitlines():
+        name, _, label = line.partition("\t")
+        name = name.strip()
+        if name and len(name) <= 64 and all(c.isalnum() or c in "-_" for c in name):
+            out.append({"name": name, "label": (label.strip() or name)[:120]})
+    return tuple(out)
+
+
+def current_config(driver: Path) -> str | None:
+    try:
+        result = subprocess.run(
+            [str(driver), "config"], capture_output=True, text=True, timeout=10, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    name = result.stdout.strip() if result.returncode == 0 else ""
+    return name or None
 
 
 def current_context(driver: Path) -> int | None:
@@ -225,10 +262,12 @@ def create_handler(
     yarn_profile: int | None = None,
     session_profiles: tuple[int, ...] = (),
     memory: MemoryModel | None = None,
+    configs: tuple[dict[str, str], ...] = (),
 ) -> type[BaseHTTPRequestHandler]:
     switch_lock = threading.Lock()
     cache_lock = threading.Lock()
-    cache: dict[str, Any] = {"at": None, "value": (None, None)}
+    cache: dict[str, Any] = {"at": None, "value": (None, None), "config": None}
+    config_names = {c["name"] for c in configs}
     status: dict[str, str | None] = {"last_error": None}
     model = memory if memory is not None else MemoryModel()
     memory_seen: dict[str, Any] = {"at": None, "key": None}
@@ -255,22 +294,33 @@ def create_handler(
             now = time.monotonic()
             if cache["at"] is None or now - cache["at"] >= state_ttl:
                 cache["value"] = current_state(driver)
+                if configs:
+                    cache["config"] = current_config(driver)
                 cache["at"] = now
                 if session_profiles and not switch_lock.locked():
                     refresh_memory(cache["value"])
             value: tuple[int | None, int | None] = cache["value"]
             return value
 
+    def cached_config() -> str | None:
+        cached_state()
+        with cache_lock:
+            value: str | None = cache["config"]
+            return value
+
     def invalidate() -> None:
         with cache_lock:
             cache["at"] = None
 
-    def run_switch(value: int, sessions: int | None) -> None:
+    def run_switch(value: int, sessions: int | None, load: str | None = None) -> None:
         # Runs with switch_lock held. The driver is not killed early: a slow
         # model load must finish (or fail and roll back) before another switch.
-        args = [str(driver), "switch", str(value)]
-        if sessions is not None:
-            args.append(str(sessions))
+        if load is not None:
+            args = [str(driver), "load", load]
+        else:
+            args = [str(driver), "switch", str(value)]
+            if sessions is not None:
+                args.append(str(sessions))
         try:
             result = subprocess.run(
                 args,
@@ -283,7 +333,8 @@ def create_handler(
                 print(result.stderr[-2000:], flush=True)
                 lines = result.stderr.strip().splitlines()
                 reason = lines[-1][:200] if lines else "check controller logs"
-                status["last_error"] = f"Gufo restart failed: {reason}"
+                what = "Config load" if load is not None else "Gufo restart"
+                status["last_error"] = f"{what} failed: {reason}"
         except (OSError, subprocess.TimeoutExpired) as exc:
             print(type(exc).__name__, flush=True)
             status["last_error"] = "Gufo restart failed; check controller logs"
@@ -321,10 +372,30 @@ def create_handler(
                 body["sessions"] = sessions
                 body["session_profiles"] = session_profiles
                 body.update(model.describe(profiles, session_profiles))
+            if configs:
+                body["config"] = cached_config()
+                body["configs"] = list(configs)
             self._json(200, body)
 
+        def _load(self, payload: dict[str, Any]) -> None:
+            name = payload.get("config")
+            if not isinstance(name, str) or name not in config_names:
+                self._json(422, {"detail": "unknown config"})
+                return
+            if not switch_lock.acquire(blocking=False):
+                self._json(409, {"detail": "a switch is already running"})
+                return
+            if current_config(driver) == name:
+                switch_lock.release()
+                self._json(200, {"config": name, "restarted": False})
+                return
+            status["last_error"] = None
+            invalidate()
+            threading.Thread(target=run_switch, args=(0, None, name), daemon=True).start()
+            self._json(202, {"config": name, "switching": True})
+
         def do_POST(self) -> None:
-            if self.path != "/switch":
+            if self.path not in ("/switch", "/load") or (self.path == "/load" and not configs):
                 self._json(404, {"detail": "not found"})
                 return
             if self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json":
@@ -340,6 +411,15 @@ def create_handler(
                 return
             if not isinstance(payload, dict):
                 payload = {}
+            if self.path == "/load":
+                self._load(payload)
+                return
+            if configs and cached_config() not in (None, configs[0]["name"]):
+                self._json(
+                    409,
+                    {"detail": "context and sessions apply to the first config; load it first"},
+                )
+                return
             value = payload.get("context_tokens")
             if type(value) is not int or value not in profiles:
                 self._json(422, {"detail": "unsupported context profile"})
@@ -417,9 +497,14 @@ def main() -> None:
         help="where to keep Gufo's measured memory figures between restarts",
     )
     parser.add_argument(
+        "--configs",
+        action="store_true",
+        help="the driver also answers configs/config/load NAME (model configs)",
+    )
+    parser.add_argument(
         "--switch-timeout",
         type=float,
-        default=600.0,
+        default=1200.0,
         help="seconds to wait for the driver's switch action, including model load",
     )
     args = parser.parse_args()
@@ -445,6 +530,7 @@ def main() -> None:
             yarn_profile=args.yarn_profile,
             session_profiles=sessions,
             memory=MemoryModel(args.memory_file),
+            configs=list_configs(args.driver) if args.configs else (),
         ),
     ).serve_forever()
 

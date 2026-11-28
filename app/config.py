@@ -52,6 +52,9 @@ def _float_env(name: str, default: float | None) -> float | None:
 @dataclass(frozen=True)
 class Settings:
     gufo_base_url: str = "http://127.0.0.1:8080"
+    # Further Gufo servers (one model each), routed by the request's model id
+    # (app/backends.py). Empty: GUFO_BASE_URL alone.
+    gufo_extra_backends: tuple[str, ...] = ()
     gufo_api_key: str = ""
     gufo_control_url: str = ""
     gufo_cache_state_path: str = ""
@@ -77,6 +80,14 @@ class Settings:
     max_inspect_body_bytes: int = 64 * 1024 * 1024
     enable_poller: bool = True
 
+    @property
+    def gufo_backends(self) -> tuple[str, ...]:
+        """Every backend, GUFO_BASE_URL first (the primary while it answers)."""
+        return (
+            self.gufo_base_url,
+            *(u for u in self.gufo_extra_backends if u != self.gufo_base_url),
+        )
+
     def __post_init__(self) -> None:
         try:
             upstream = urlsplit(self.gufo_base_url)
@@ -84,6 +95,10 @@ class Settings:
                 raise ValueError
         except ValueError:
             raise ValueError("GUFO_BASE_URL must be an http:// or https:// URL") from None
+        for url in self.gufo_extra_backends:
+            extra = urlsplit(url)
+            if extra.scheme not in ("http", "https") or not extra.hostname:
+                raise ValueError("GUFO_EXTRA_BACKENDS must list http:// or https:// URLs")
         if self.gufo_control_url:
             control = urlsplit(self.gufo_control_url)
             if control.scheme != "http" or control.hostname not in {"127.0.0.1", "localhost"}:
@@ -132,6 +147,11 @@ class Settings:
         env = os.environ
         return cls(
             gufo_base_url=env.get("GUFO_BASE_URL", cls.gufo_base_url).rstrip("/"),
+            gufo_extra_backends=tuple(
+                url.strip().rstrip("/")
+                for url in env.get("GUFO_EXTRA_BACKENDS", "").split(",")
+                if url.strip()
+            ),
             gufo_api_key=env.get("GUFO_API_KEY", ""),
             gufo_control_url=env.get("GUFO_CONTROL_URL", "").rstrip("/"),
             gufo_cache_state_path=env.get("GUFO_CACHE_STATE_PATH", ""),
