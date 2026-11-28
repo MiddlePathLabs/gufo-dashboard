@@ -79,6 +79,9 @@ def test_requests_route_by_model_and_listing_merges(tmp_path: Path) -> None:
         with dash.client() as c:
             ids = [m["id"] for m in c.get("/v1/models").json()["data"]]
             assert ids == ["qwen", "inkling"]
+            filters = c.get("/api/models").json()
+            assert filters["serving"] == ["qwen", "inkling"]
+            assert set(filters["models"]) == {"qwen", "inkling"}
             assert _chat(c, "inkling")["server"] == "inkling"
             assert _chat(c, "qwen")["server"] == "qwen"
             # Unknown model: the primary, the first backend that answers.

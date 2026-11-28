@@ -43,6 +43,7 @@ class Poller:
         interval: float,
         api_key: str = "",
         base_url_fn: Callable[[], str] | None = None,
+        backend_urls: tuple[str, ...] = (),
     ) -> None:
         self.base_url = base_url.rstrip("/")
         # Several backends: follow the primary (Backends.primary).
@@ -67,6 +68,14 @@ class Poller:
         self.baseline: Baseline | None = None
         self._last_snapshot: tuple[Any, ...] | None = None
         self._task: asyncio.Task[None] | None = None
+        self.backend_pollers = (
+            {
+                url: Poller(url, client, writer, inflight_count, interval, api_key)
+                for url in backend_urls
+            }
+            if len(backend_urls) > 1
+            else {}
+        )
 
     # -- lifecycle ---------------------------------------------------------- #
 
@@ -111,6 +120,9 @@ class Poller:
             return None
 
     async def poll_once(self) -> None:
+        if self.backend_pollers:
+            await self._poll_backends()
+            return
         now = now_ms()
         self.last_poll_ms = now
         ready_model: str | None = None
@@ -156,6 +168,40 @@ class Poller:
                 now,
                 prompt_excludes_cached=prom.prompt_excludes_cached(r.text),
             )
+
+    async def _poll_backends(self) -> None:
+        # Keep counters and reset detection separate for each engine.
+        await asyncio.gather(*(p.poll_once() for p in self.backend_pollers.values()))
+        online = [p for p in self.backend_pollers.values() if p.online]
+        primary_url = self.base_url_fn() if self.base_url_fn else self.base_url
+        primary = self.backend_pollers.get(primary_url, next(iter(self.backend_pollers.values())))
+        self.last_poll_ms = now_ms()
+        self.last_error = None if online else primary.last_error
+        self._set_online(bool(online), primary.model if online else None, self.last_poll_ms)
+        self.context_lengths = {
+            model: length for p in online for model, length in p.context_lengths.items()
+        }
+        for name in ("requests_processing", "requests_deferred"):
+            values = [getattr(p, name) for p in online]
+            setattr(
+                self, name, sum(values) if values and all(v is not None for v in values) else None
+            )
+        units = {p.prompt_excludes_cached for p in online}
+        self.prompt_excludes_cached = units == {True}
+        self.counters = (
+            {
+                key: sum(p.counters[key] for p in online if p.counters)
+                for key in ("prompt", "predicted")
+            }
+            if online and all(p.counters is not None for p in online) and len(units) == 1
+            else None
+        )
+        # Rates cannot be combined meaningfully across different models.
+        self.gauges = (
+            online[0].gauges.copy() if len(online) == 1 else {"prompt": None, "predicted": None}
+        )
+        # A single baseline cannot reconcile independent engine resets.
+        self.baseline = None
 
     def _set_online(self, online: bool, model: str | None, now: int) -> None:
         if online and self.online is not True:
@@ -239,6 +285,9 @@ class Poller:
     def status(self) -> dict[str, Any]:
         now = now_ms()
         return {
+            "per_model": {
+                p.model: p.status() for p in self.backend_pollers.values() if p.model and p.online
+            },
             "online": bool(self.online),
             "model": self.model,
             "context_length": self.context_lengths.get(self.model or ""),

@@ -228,6 +228,7 @@ def create_app(settings: Settings | None = None) -> ASGIApp:
             settings.poll_interval_seconds,
             settings.gufo_api_key,
             base_url_fn=backends.primary if backends.multi else None,
+            backend_urls=settings.gufo_backends,
         )
         conn = connect(settings.database_path)
         try:

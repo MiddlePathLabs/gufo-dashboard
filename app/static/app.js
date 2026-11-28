@@ -15,7 +15,8 @@
   const state = {
     view: store.get("view", "live") === "history" ? "history" : "live",
     range: store.get("range", "24h"),
-    model: null, // null = not chosen yet (defaults to current model)
+    model: null, // null = not chosen yet
+    modelAutomatic: true, // follow the running setup until the user picks a filter
     filter: store.get("filter", "all"),
     chartInterval: store.get("chartInterval", "1800000") === "900000" ? "900000" : "1800000",
     insight: store.get("insight", "spec"),
@@ -207,16 +208,29 @@
     dot.className = "dot " + (s.online ? "dot-ok" : "dot-bad");
     $("status-text").textContent = s.online ? "online" : "offline";
     $("status-text").className = s.online ? "" : "status-down";
-    $("cur-model").textContent = s.model || DASH;
-    $("cur-model").title = s.model || "";
+    const serving = Object.keys(s.per_model || {});
+    const live = state.model ? s.per_model?.[state.model] || s : s;
+    $("cur-model").textContent = serving.length > 1 ? serving.join(" + ") : s.model || DASH;
+    $("cur-model").title = serving.length > 1 ? serving.join(" + ") : s.model || "";
     $("gufo-version").textContent = s.gufo_version || DASH;
     $("cur-ctx").textContent = isNum(s.context_length) ? fInt(s.context_length) : DASH;
     $("ready-for").textContent = isNum(s.observed_ready_ms) ? fDur(s.observed_ready_ms) : DASH;
     renderListener(s.listener);
-    $("live-processing").textContent = fInt(s.upstream_requests?.processing);
-    $("live-queued").textContent = fInt(s.upstream_requests?.deferred);
-    $("live-prompt-rate").textContent = isNum(s.gauges?.last_request_prefill_tps) ? `${fTps(s.gauges.last_request_prefill_tps)} tok/s` : DASH;
-    $("live-decode-rate").textContent = isNum(s.gauges?.last_request_decode_tps) ? `${fTps(s.gauges.last_request_decode_tps)} tok/s` : DASH;
+    $("live-processing").textContent = fInt(live.upstream_requests?.processing);
+    $("live-queued").textContent = fInt(live.upstream_requests?.deferred);
+    $("live-prompt-rate").textContent = isNum(live.gauges?.last_request_prefill_tps) ? `${fTps(live.gauges.last_request_prefill_tps)} tok/s` : DASH;
+    $("live-decode-rate").textContent = isNum(live.gauges?.last_request_decode_tps) ? `${fTps(live.gauges.last_request_decode_tps)} tok/s` : DASH;
+    $("live-engine-summary").hidden = serving.length > 1;
+    $("live-engines").hidden = serving.length <= 1;
+    $("live-engines").innerHTML = serving.length > 1 ? serving.map((model) => {
+      const engine = s.per_model[model];
+      const rate = (value) => isNum(value) ? `${fTps(value)} tok/s` : DASH;
+      return `<div class="model-h">${esc(model)}</div><div class="live-readings">`
+        + `<div><span>Processing</span><strong>${fInt(engine.upstream_requests?.processing)}</strong></div>`
+        + `<div><span>Queued</span><strong>${fInt(engine.upstream_requests?.deferred)}</strong></div>`
+        + `<div><span>Prefill gauge</span><strong>${rate(engine.gauges?.last_request_prefill_tps)}</strong></div>`
+        + `<div><span>Decode gauge</span><strong>${rate(engine.gauges?.last_request_decode_tps)}</strong></div></div>`;
+    }).join("") : "";
     $("test-model").textContent = s.model || "No model loaded";
     $("test-send").disabled = state.testPending || !s.online || !s.model;
     renderContextControls();
@@ -693,7 +707,7 @@
     document.querySelector(selector).append(button);
   }
   $("cur-ctx").parentElement.title = statHelp("Context");
-  $("cur-model").parentElement.title = "Model currently loaded in Gufo. Selected-range statistics can also include previously loaded models.";
+  $("cur-model").parentElement.title = "Models currently served by Gufo. Selected-range statistics can also include previously loaded models.";
   $("gufo-version").parentElement.title = "Version of the running Gufo runtime image, read from the image label by the host cache observer. A dash means the observer is not configured or its state file is unavailable.";
   $("status-text").title = "Online means the latest Gufo readiness poll succeeded. Offline means Gufo was not ready or the poll failed.";
   $("refresh-text").title = "Age of the latest successful refresh. Pausing affects dashboard refreshes, not Gufo inference or request recording.";
@@ -1133,23 +1147,24 @@
     } else {
       const s = state.status;
       if (!s) { body.innerHTML = ""; return; }
-      const c = s.counters || {};
+      const engine = state.model ? s.per_model?.[state.model] || s : s;
+      const c = engine.counters || {};
       const u = s.unattributed || {};
       const p = s.pipeline || {};
       let un = DASH, unNote = "";
-      if (!u.available) unNote = "Waiting for an idle moment to take a baseline.";
+      if (!u.available) unNote = Object.keys(s.per_model || {}).length ? "Unattributed-token estimates are unavailable with multiple backends." : "Waiting for an idle moment to take a baseline.";
       else if (s.in_flight.count > 0 || s.upstream_requests?.processing > 0 || s.upstream_requests?.deferred > 0 || p.queue_size > 0) unNote = "Hidden while requests or statistics are pending.";
       else if (u.visible) {
         un = `${fInt(u.prompt_tokens)} prompt / ${fInt(u.completion_tokens)} gen`;
         unNote = "Likely direct :8080 traffic. Other explanations: dropped or failed stats rows, cancelled requests, requests still in flight.";
       } else un = "none";
       body.innerHTML = kvRows([
-        ["prompt_tokens_total", fInt(c.prompt), `Gufo's prompt-token counter since the engine counter was reset, including direct and proxied traffic. ${s.prompt_counter_excludes_cached ? "Counts newly prefilled tokens only; cached tokens are excluded." : "Counts full prompt tokens, including cached tokens."}`],
+        ["prompt_tokens_total", fInt(c.prompt), `Gufo's prompt-token counter since the engine counter was reset, including direct and proxied traffic. ${engine.prompt_counter_excludes_cached ? "Counts newly prefilled tokens only; cached tokens are excluded." : "Counts full prompt tokens, including cached tokens."}`],
         ["tokens_predicted_total", fInt(c.predicted)],
-        ["Gufo requests processing", fInt(s.upstream_requests?.processing)],
-        ["Gufo requests deferred", fInt(s.upstream_requests?.deferred)],
-        ["Last prefill tok/s (Gufo)", fTps(s.gauges?.last_request_prefill_tps)],
-        ["Last decode tok/s (Gufo)", fTps(s.gauges?.last_request_decode_tps)],
+        ["Gufo requests processing", fInt(engine.upstream_requests?.processing)],
+        ["Gufo requests deferred", fInt(engine.upstream_requests?.deferred)],
+        ["Last prefill tok/s (Gufo)", fTps(engine.gauges?.last_request_prefill_tps)],
+        ["Last decode tok/s (Gufo)", fTps(engine.gauges?.last_request_decode_tps)],
         ["Unattributed Gufo tokens", un, statHelp("Unattributed Gufo tokens") + (u.available ? ` Baseline: ${fDateTime(u.baseline_ms)}.` : "")],
         ["In flight", fInt(s.in_flight.count)],
         ["Baseline", u.available ? esc(fDateTime(u.baseline_ms)) : "waiting for idle"],
@@ -1549,6 +1564,7 @@
   const modelSel = $("model-filter");
   $("choose-model").addEventListener("click", () => { modelSel.focus(); });
   modelSel.addEventListener("change", () => {
+    state.modelAutomatic = false;
     state.model = modelSel.value || "";
     observability.clearDrilldown();
     resetData();
@@ -1559,9 +1575,16 @@
   async function refreshModels() {
     const res = await api("/api/models");
     const names = res.models;
-    if (state.model === null) state.model = res.current || "";
+    const serving = res.serving || (res.current ? [res.current] : []);
+    const previous = state.model;
+    if (state.modelAutomatic) state.model = serving.length > 1 ? "" : res.current || "";
+    if (previous !== null && previous !== state.model) {
+      observability.clearDrilldown();
+      resetData();
+      resetFeed();
+    }
     if (state.model && !names.includes(state.model)) names.push(state.model);
-    const opts = [`<option value="">All models</option>`].concat(names.map((n) => `<option value="${esc(n)}"${n === res.current ? " data-current" : ""}>${esc(n)}${n === res.current ? " (current)" : ""}</option>`));
+    const opts = [`<option value="">All models</option>`].concat(names.map((n) => `<option value="${esc(n)}"${n === res.current ? " data-current" : ""}>${esc(n)}${serving.includes(n) ? " (serving)" : ""}</option>`));
     const html = opts.join("");
     if (modelSel.dataset.html !== html) { modelSel.innerHTML = html; modelSel.dataset.html = html; }
     modelSel.value = state.model;

@@ -231,3 +231,66 @@ def test_status_api(tmp_path: Path, fake_server: ServerThread) -> None:
             assert models["current"] == MODEL and MODEL in models["models"]
     finally:
         d.server.stop()
+
+
+def test_multi_backend_metrics_are_polled_independently(tmp_path: Path) -> None:
+    totals = {"qwen": 0, "inkling": 420}
+    down: set[str] = set()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        model = request.url.host
+        assert model is not None
+        if model in down:
+            return httpx.Response(503)
+        if request.url.path == "/ready":
+            return httpx.Response(200, json={"status": "ready", "model": model})
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": model, "context_length": 131072}]})
+        return httpx.Response(
+            200,
+            text=(
+                f"{prom.PROMPT_TOTAL} {totals[model] * 2}\n"
+                f"{prom.PREDICTED_TOTAL} {totals[model]}\n"
+                f"{prom.PROMPT_RATE} 2000\n{prom.PREDICTED_RATE} 65\n"
+                f"{prom.REQUESTS_PROCESSING} 1\n{prom.REQUESTS_DEFERRED} 0\n"
+            ),
+        )
+
+    async def run() -> None:
+        path = str(tmp_path / "multi.sqlite")
+        db.init_db(path)
+        writer = StatsWriter(path, 1000, 90, 7)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            p = Poller(
+                "http://qwen",
+                client,
+                writer,
+                lambda: 0,
+                5,
+                backend_urls=("http://qwen", "http://inkling"),
+            )
+            await p.poll_once()
+            status = p.status()
+            assert status["counters"] == {"prompt": 840, "predicted": 420}
+            assert status["upstream_requests"] == {"processing": 2, "deferred": 0}
+            assert status["per_model"]["inkling"]["gauges"]["last_request_decode_tps"] == 65
+            assert status["per_model"]["qwen"]["counters"]["predicted"] == 0
+            assert status["gauges"]["last_request_decode_tps"] is None
+            assert set(p.context_lengths) == {"qwen", "inkling"}
+            assert p.baseline is None
+            # A reset on Inkling must not be compared against Qwen's counters.
+            totals.update(qwen=10, inkling=2)
+            await p.poll_once()
+            assert p.counters == {"prompt": 24, "predicted": 12}
+            assert p.backend_pollers["http://qwen"].counters == {"prompt": 20, "predicted": 10}
+            down.add("inkling")
+            await p.poll_once()
+            assert p.online
+            assert set(p.status()["per_model"]) == {"qwen"}
+            assert p.counters == {"prompt": 20, "predicted": 10}
+            down.add("qwen")
+            await p.poll_once()
+            assert not p.online
+            assert p.counters is None
+
+    asyncio.run(run())

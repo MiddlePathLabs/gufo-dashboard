@@ -73,12 +73,13 @@
     <div class="live-grid">
       <section class="panel live-panel" aria-labelledby="engine-heading">
         <div class="panel-head"><h2 id="engine-heading">Engine</h2><button type="button" class="help-btn" data-help="engine" aria-label="About engine readings">?</button></div>
-        <div class="live-readings">
+        <div id="live-engine-summary" class="live-readings">
           <div><span>Processing</span><strong id="live-processing">—</strong></div>
           <div><span>Queued</span><strong id="live-queued">—</strong></div>
           <div><span>Prefill gauge</span><strong id="live-prompt-rate">—</strong></div>
           <div><span>Decode gauge</span><strong id="live-decode-rate">—</strong></div>
         </div>
+        <div id="live-engines" hidden></div>
         <p class="note">Engine-wide gauges include traffic sent directly to Gufo.</p>
         <div id="context-controls" class="context-controls" hidden>
           <div id="config-block" hidden>

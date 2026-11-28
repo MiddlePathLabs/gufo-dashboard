@@ -244,7 +244,13 @@ def models(request: Request) -> dict[str, Any]:
     current = _ctx(request).poller.model
     if current and current not in seen:
         seen.append(current)
-    return {"models": sorted(seen), "current": current}
+    backends = _ctx(request).proxy.backends
+    serving = (
+        [m["id"] for m in backends.merged_models()["data"]]
+        if backends is not None
+        else ([current] if current else [])
+    )
+    return {"models": sorted(set(seen) | set(serving)), "current": current, "serving": serving}
 
 
 @router.get("/summary")

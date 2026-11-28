@@ -46,3 +46,29 @@ test("scatter fits the selected finite points including real zeroes and singleto
   assert.ok(axis.max > 25 && axis.max < 30);
   assert.ok(chart.domain([1500]).min < 1500 && chart.domain([1500]).max > 1500);
 });
+
+const appScript = readFileSync(join(__dirname, "../app/static/app.js"), "utf8");
+const refreshModelsSource = appScript.slice(appScript.indexOf("  async function refreshModels()"), appScript.indexOf('  $("pause").addEventListener'));
+
+test("dual-model setup shows all traffic by default and preserves a chosen filter", async () => {
+  const state = { model: null, modelAutomatic: true };
+  const modelSel = { dataset: {} };
+  let serving = ["qwen", "inkling"];
+  const refreshModels = runInNewContext(refreshModelsSource + "\nrefreshModels", {
+    state, modelSel, esc: (s) => s,
+    api: async () => ({ models: [...serving], current: serving[0], serving }),
+    observability: { clearDrilldown() {} }, resetData() {}, resetFeed() {},
+  });
+  await refreshModels();
+  assert.equal(modelSel.value, "");
+  assert.match(modelSel.innerHTML, /inkling \(serving\)/);
+  // Automatically follow a config change, but never replace a user's choice.
+  serving = ["qwen"];
+  await refreshModels();
+  assert.equal(modelSel.value, "qwen");
+  state.modelAutomatic = false;
+  state.model = "inkling";
+  serving = ["qwen", "inkling"];
+  await refreshModels();
+  assert.equal(modelSel.value, "inkling");
+});

@@ -148,9 +148,7 @@ still opts out. While `PROJECTION_PORT` is set, the main port adds
 `"projection": false` to such requests instead, so a Gufo started with
 `--projection-default-on` cannot steer them and the two ports stay a clean A/B;
 an explicit `"projection": true` on the main port is still honored. Without
-`PROJECTION_PORT` the main port forwards bodies untouched. Both ports share one
-Gufo server and one loaded model, and both
-are recorded. Gufo reads the field only on Chat Completions, so the projection
+`PROJECTION_PORT` the main port forwards bodies untouched. Both ports share the configured Gufo backends, and requests on both are recorded. Gufo reads the field only on Chat Completions, so the projection
 port answers Responses, Messages, Completions and `/completion` requests with
 `400 projection_unsupported_endpoint` instead of running them unsteered, and
 closes WebSocket proxy connections. Other routes, such as `/v1/models`, and the
@@ -262,3 +260,17 @@ checks the exported dependency pins, and builds the Docker image.
 
 [MIT](LICENSE). The bundled Chart.js distribution has its own
 [MIT license notice](app/static/vendor/LICENSE.chartjs.md).
+
+### Multiple model backends
+
+Set `GUFO_EXTRA_BACKENDS` to comma-separated Gufo URLs in addition to
+`GUFO_BASE_URL`. The dashboard merges their model listings and routes requests
+by model ID. Both plain and projection listeners use the same backend registry.
+Each projected model needs its own backend with its matching projection vector.
+
+When several models are serving, the page defaults to **All models**, so traffic
+on a second backend is visible. Select a model to see its performance cards and
+prefill/decode rates; the live panel shows each serving engine separately. Explicit
+filter selections are preserved while the page is open. All backends are polled
+for counters and live processing/queue counts. Unattributed-token estimates are
+unavailable in this mode because each engine has independent counter resets.
