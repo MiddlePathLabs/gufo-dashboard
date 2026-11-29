@@ -15,9 +15,10 @@
   const state = {
     view: store.get("view", "live") === "history" ? "history" : "live",
     range: store.get("range", "24h"),
-    model: null, // null = not chosen yet (defaults to current model)
+    model: null, // null = not chosen yet
+    modelAutomatic: true, // follow the running setup until the user picks a filter
     filter: store.get("filter", "all"),
-    metric: store.get("metric", "decode_tps"),
+    chartInterval: store.get("chartInterval", "1800000") === "900000" ? "900000" : "1800000",
     insight: store.get("insight", "spec"),
     paused: false,
     status: null,
@@ -30,10 +31,14 @@
     dataGeneration: 0,
     updatingSelection: false,
     testPending: false,
+    testModel: null,
     contextInfo: null,
     contextRequesting: false,
     contextError: "",
-    contextChoice: null, // size picked in the dropdown; null = follow the running size
+    contextChoice: null,
+    sessionsChoice: null, // session count picked; null = follow the running count // size picked in the dropdown; null = follow the running size
+    longRequestMinutes: [1, 5, 10, 30].includes(Number(store.get("longRequestMinutes", "5"))) ? Number(store.get("longRequestMinutes", "5")) : 5,
+    configChoice: null, // model config picked; null = follow the running one
   };
 
   // ------------------------------------------------------------------ utils
@@ -120,7 +125,7 @@
   }
   async function api(path, opts) {
     const resource = path.split("?")[0];
-    const monitored = !resource.startsWith("/api/requests/");
+    const monitored = !resource.startsWith("/api/requests/") && resource !== "/api/diagnostic-requests";
     setBusy(1);
     try {
       const r = await fetch(path, opts);
@@ -171,13 +176,13 @@
     document.body.classList.toggle("on-projection", projected);
     $("port-badge").hidden = !projected;
     $("proxy-kind").hidden = !l?.projection_port;
-    $("proxy-kind").textContent = projected ? "projection" : "plain";
+    $("proxy-kind").textContent = projected ? "Projection" : "Plain";
     $("proxy-url-wrap").title = projected
       ? "Chat completions sent here get \"projection\": true unless they set the field. Other generation endpoints are refused on this port."
       : "Point clients here instead of :8080. Requests are forwarded unchanged.";
     $("alt-url-wrap").hidden = !other;
     if (other) {
-      $("alt-kind").textContent = projected ? "plain" : "projection";
+      $("alt-kind").textContent = projected ? "Plain" : "Projection";
       $("alt-url").textContent = `${location.protocol}//${location.hostname}:${other}/v1`;
       $("alt-url-wrap").classList.toggle("proj", !projected);
       $("alt-url-wrap").title = projected
@@ -199,31 +204,117 @@
     $("favicon").href = `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='9' width='3' height='6' fill='${fill}'/%3E%3Crect x='6.5' y='5' width='3' height='10' fill='${fill}'/%3E%3Crect x='12' y='1' width='3' height='14' fill='${fill}'/%3E%3C/svg%3E`;
   }
 
+  // Model scope, availability and warning thresholds share one definition per view.
+  function scopedFlights(s, model) {
+    return (s.in_flight?.items || []).filter((item) => !model || item.model === model);
+  }
+
+  function flightSummary(items, minutes) {
+    return {
+      count: items.length,
+      oldest: items.length ? Math.max(...items.map((item) => item.elapsed_ms)) : null,
+      longRunning: items.filter((item) => item.elapsed_ms >= minutes * 60000).length,
+    };
+  }
+
+  function backendHealth(s, info) {
+    const backends = s.backends || [];
+    const config = info?.configs?.find((c) => c.name === info.config);
+    const expected = Array.isArray(config?.models) ? config.models : [];
+    const rows = backends.map((backend) => ({
+      ...backend,
+      label: backend.model || backend.address || `Server ${backend.id}`,
+      standby: expected.length > 0 && !expected.includes(backend.model) && backend.online !== true,
+    }));
+    for (const model of expected) {
+      if (!rows.some((row) => row.model === model)) rows.push({model, label: model, online: false, standby: false});
+    }
+    const checked = expected.length ? rows.filter((row) => expected.includes(row.model)) : rows;
+    const ready = checked.filter((row) => row.online === true).length;
+    const pending = checked.some((row) => row.online == null);
+    const status = info?.switching ? "switching" : !checked.length ? (s.online ? "online" : "offline")
+      : ready === checked.length ? "online" : ready ? "degraded" : pending ? "checking" : "offline";
+    return {status, rows, ready, total: checked.length};
+  }
+
+  function renderAvailability(s) {
+    if (state.refreshErrors?.has("/api/status")) return;
+    const health = backendHealth(s, state.contextInfo);
+    $("status-dot").className = "dot " + ({online: "dot-ok", degraded: "dot-warn", switching: "dot-warn", offline: "dot-bad"}[health.status] || "dot-unknown");
+    $("status-text").textContent = health.status;
+    $("status-text").className = health.status === "degraded" ? "warn" : health.status === "offline" ? "status-down" : "";
+    $("status-text").title = health.total ? `${health.ready} of ${health.total} expected backends ready` : "";
+    // With several engines serving, each model's row heads its own readings block instead.
+    const serving = new Set(Object.keys(s.per_model || {}));
+    $("backend-status").innerHTML = health.rows
+      .filter((row) => !(serving.size > 1 && serving.has(row.model)))
+      .map(backendRowHtml).join("");
+  }
+
+  // A backend row names the model (or, with none loaded, the server address) and states
+  // the context and sessions it runs with, so the configuration needs no separate summary.
+  function backendRowHtml(row) {
+    const [label, tone] = row.online === true ? ["Ready", "ready"] : row.standby ? ["Off", "off"]
+      : row.online == null ? ["Checking", "off"] : ["Unavailable", "bad"];
+    const detail = row.model
+      ? [modelCapacity(row.model), row.address].filter(Boolean).join(" · ")
+      : row.standby ? "Not used by the loaded config" : "No model loaded";
+    return `<div class="backend-row backend-${tone}"><div class="backend-name"><strong>${esc(row.label)}</strong>`
+      + `${detail ? `<span>${esc(detail)}</span>` : ""}</div><span class="backend-state">${label}</span></div>`;
+  }
+
+  function modelCapacity(model) {
+    const info = state.contextInfo || {};
+    const contexts = info.model_contexts || {};
+    const sessions = info.model_sessions || {};
+    const engine = state.status?.per_model?.[model] || (state.status?.model === model ? state.status : {});
+    const tokens = contexts[model] ?? (Object.keys(contexts).length ? null : info.context_tokens) ?? engine.context_length;
+    const count = sessions[model] ?? (Object.keys(sessions).length ? null : info.sessions);
+    return [isNum(tokens) ? `${contextLabel(tokens)} context` : "", isNum(count) ? sessionsLabel(count) : ""].filter(Boolean).join(" · ");
+  }
+
   function renderStatus(s) {
-    const dot = $("status-dot");
-    dot.className = "dot " + (s.online ? "dot-ok" : "dot-bad");
-    $("status-text").textContent = s.online ? "online" : "offline";
-    $("status-text").className = s.online ? "" : "status-down";
-    $("cur-model").textContent = s.model || DASH;
-    $("cur-model").title = s.model || "";
+    renderAvailability(s);
+    const serving = Object.keys(s.per_model || {});
+    const live = state.model ? (s.per_model?.[state.model] || (state.model === s.model && !s.backends?.some((b) => b.model === state.model && b.online !== true) ? s : {})) : s;
+    $("cur-model").textContent = serving.length > 1 ? serving.join(" + ") : s.model || DASH;
+    $("cur-model").title = serving.length > 1 ? serving.join(" + ") : s.model || "";
     $("gufo-version").textContent = s.gufo_version || DASH;
     $("cur-ctx").textContent = isNum(s.context_length) ? fInt(s.context_length) : DASH;
     $("ready-for").textContent = isNum(s.observed_ready_ms) ? fDur(s.observed_ready_ms) : DASH;
     renderListener(s.listener);
-    $("live-processing").textContent = fInt(s.upstream_requests?.processing);
-    $("live-queued").textContent = fInt(s.upstream_requests?.deferred);
-    $("live-prompt-rate").textContent = isNum(s.gauges?.last_request_prefill_tps) ? `${fTps(s.gauges.last_request_prefill_tps)} tok/s` : DASH;
-    $("live-decode-rate").textContent = isNum(s.gauges?.last_request_decode_tps) ? `${fTps(s.gauges.last_request_decode_tps)} tok/s` : DASH;
-    $("test-model").textContent = s.model || "No model loaded";
-    $("test-send").disabled = state.testPending || !s.online || !s.model;
+    $("live-processing").textContent = fInt(live.upstream_requests?.processing);
+    $("live-queued").textContent = fInt(live.upstream_requests?.deferred);
+    $("live-prompt-rate").textContent = isNum(live.gauges?.last_request_prefill_tps) ? `${fTps(live.gauges.last_request_prefill_tps)} tok/s` : DASH;
+    $("live-decode-rate").textContent = isNum(live.gauges?.last_request_decode_tps) ? `${fTps(live.gauges.last_request_decode_tps)} tok/s` : DASH;
+    $("live-engine-summary").hidden = serving.length > 1;
+    $("live-engines").hidden = serving.length <= 1;
+    const backendRows = backendHealth(s, state.contextInfo).rows;
+    $("live-engines").innerHTML = serving.length > 1 ? serving.map((model) => {
+      const engine = s.per_model[model];
+      const rate = (value) => isNum(value) ? `${fTps(value)} tok/s` : DASH;
+      const row = backendRows.find((r) => r.model === model) || {model, label: model, online: true};
+      return `<section class="engine-readings">${backendRowHtml(row)}<div class="live-readings">`
+        + `<div><span>Processing</span><strong>${fInt(engine.upstream_requests?.processing)}</strong></div>`
+        + `<div><span>Queued</span><strong>${fInt(engine.upstream_requests?.deferred)}</strong></div>`
+        + `<div><span>Prefill gauge</span><strong>${rate(engine.gauges?.last_request_prefill_tps)}</strong></div>`
+        + `<div><span>Decode gauge</span><strong>${rate(engine.gauges?.last_request_decode_tps)}</strong></div></div></section>`;
+    }).join("") : "";
+    renderTestModels(s);
     renderContextControls();
 
     const inf = s.in_flight || { count: 0, items: [] };
-    const active = inf.items;
-    $("live-active").innerHTML = active.length ? active.map((i) => `<div class="active-row"><span>${esc(i.model || "unknown model")} · ${esc(ENDPOINT_SHORT[i.endpoint] || i.endpoint)}${i.is_streaming ? " · stream" : ""}</span><span>${esc(i.phase || "running")} · ${fDur(i.elapsed_ms)}</span></div>`).join("") : `<p class="empty">No active proxy requests.</p>`;
-    const scoped = state.model ? (inf.per_model?.[state.model] || 0) : inf.count;
-    setCard("inflight", fInt(scoped), inf.items.length ? `oldest ${fDur(Math.max(...inf.items.map((i) => i.elapsed_ms)))}` : state.model && inf.count !== scoped ? `${inf.count} total` : "idle");
-    const progress = inf.items.filter((i) => (!state.model || i.model === state.model) && i.phase === "prefill" && i.prompt_progress);
+    const total = flightSummary(inf.items, state.longRequestMinutes);
+    const flightModels = [...new Set(inf.items.map((item) => item.model || "unknown model"))];
+    const oneModel = flightModels.length === 1;
+    $("request-overview").innerHTML = `<span><strong>${fInt(total.count)}</strong> active</span><span><strong>${total.oldest === null ? DASH : fDur(total.oldest)}</strong> oldest</span><span class="${total.longRunning ? "warn" : ""}"><strong>${fInt(total.longRunning)}</strong> over ${state.longRequestMinutes} min</span>`
+      + (oneModel ? `<span class="request-scope" title="All active requests use this model">${esc(flightModels[0])}</span>` : "");
+    renderActiveList($("live-active"), inf.items, `<p class="empty">No active proxy requests.</p>`, !oneModel);
+    renderActiveActivity();
+    const scoped = scopedFlights(s, state.model);
+    const summary = flightSummary(scoped, state.longRequestMinutes);
+    setCard("inflight", fInt(summary.count), summary.oldest !== null ? `oldest ${fDur(summary.oldest)}` : "idle");
+    const progress = scoped.filter((i) => i.phase === "prefill" && i.prompt_progress);
     if (progress.length) {
       const item = progress.sort((a, b) => a.started_at_ms - b.started_at_ms)[0];
       const p = item.prompt_progress;
@@ -231,6 +322,74 @@
     }
     if (state.insight === "gufo" || state.insight === "cache") renderInsights();
   }
+
+  // One fixed-height row per request: age, phase, a one-line prompt preview and its context.
+  function activeRequestHtml(item, showModel = true) {
+    const preview = Array.from(promptPreview(item.question || ""));
+    const unavailable = state.status?.content_capture?.enabled === false
+      ? "Prompt unavailable. Enable content capture for future requests."
+      : "Prompt text is unavailable for this request.";
+    const prompt = item.question
+      ? `<details class="active-prompt"><summary><span class="active-prompt-preview">${esc(preview.slice(0, 160).join(""))}${preview.length > 160 ? "…" : ""}</span><span class="active-prompt-label">Hide prompt</span></summary><p>${esc(item.question)}</p>${item.question_truncated ? '<small>Prompt truncated at the capture limit.</small>' : ""}</details>`
+      : `<p class="active-prompt-note">${unavailable}</p>`;
+    const longRunning = item.elapsed_ms >= state.longRequestMinutes * 60000;
+    const phase = ["waiting", "prefill", "generating"].includes(item.phase) ? item.phase : "waiting";
+    const p = item.prompt_progress;
+    const hasProgress = phase === "prefill" && p && Number.isFinite(p.total) && p.total > 0;
+    const share = (v) => Number.isFinite(v) ? Math.max(0, Math.min(100, (v / p.total) * 100)) : 0;
+    const cached = hasProgress ? share(p.cache) : 0;
+    const bar = hasProgress
+      ? `<div class="prefill-bar" role="img" aria-label="Prefill ${Math.round(share(p.processed))}% processed"><span class="prefill-cached" style="width:${cached.toFixed(1)}%"></span><span class="prefill-done" style="width:${Math.max(0, share(p.processed) - cached).toFixed(1)}%"></span></div>`
+      : "";
+    const meta = [
+      showModel ? esc(item.model || "unknown model") : "",
+      esc(ENDPOINT_SHORT[item.endpoint] || item.endpoint || ""),
+      item.is_streaming ? "stream" : "",
+      hasProgress ? `${fCompact(p.cache)} cached · ${fCompact(p.processed)} of ${fCompact(p.total)} processed` : "",
+    ].filter(Boolean).join(" · ");
+    return `<div class="active-request${longRunning ? " request-long" : ""}">`
+      + `<span class="active-age"${longRunning ? ' title="Long-running"' : ""}>${fDur(item.elapsed_ms)}${longRunning ? '<span class="sr"> long-running</span>' : ""}</span>`
+      + `<span class="phase-pill phase-${phase}">${phase}</span>`
+      + `<div class="active-body">${prompt}${meta ? `<div class="active-meta">${meta}</div>` : ""}${bar}</div></div>`;
+  }
+
+  // Agent prompts open with markdown headings and format instructions; the preview skips
+  // them so rows show what the request is about. The expanded prompt keeps the full text.
+  const PROMPT_BOILERPLATE = /^(?:#{1,6}\s|[-=*_]{3,}$|(?:return|respond|reply|output|answer)\b[^.\n]{0,40}\bjson\b)/i;
+  function promptPreview(text) {
+    const lines = String(text).split("\n").map((line) => line.trim()).filter(Boolean);
+    const useful = lines.filter((line) => !PROMPT_BOILERPLATE.test(line));
+    return (useful.length ? useful : lines).join(" ").replace(/\s+/g, " ");
+  }
+
+  function renderActiveActivity() {
+    const items = (state.status?.in_flight?.items || []).filter((item) =>
+      (!state.model || item.model === state.model) &&
+      (state.filter === "all" || (state.filter === "streaming" && item.is_streaming) ||
+        (state.filter === "content" && item.question)));
+    const el = $("activity-active");
+    el.hidden = !items.length;
+    renderActiveList(el, items, "", !state.model && new Set(items.map((item) => item.model)).size > 1);
+  }
+
+  function renderActiveList(el, items, empty = "", showModel = true) {
+    // Preserve expanded prompts and keyboard focus across status refreshes.
+    const expanded = new Set(Array.from(el.querySelectorAll("details[open]")).map((d) => d.closest("[data-flight-id]").dataset.flightId));
+    const focused = el.contains(document.activeElement) ? document.activeElement.closest("[data-flight-id]")?.dataset.flightId : null;
+    el.innerHTML = items.length ? [...items].sort((a, b) => b.elapsed_ms - a.elapsed_ms || a.id - b.id).map((item) => `<div data-flight-id="${item.id}">${activeRequestHtml(item, showModel)}</div>`).join("") : empty;
+    el.querySelectorAll("[data-flight-id]").forEach((row) => {
+      if (expanded.has(row.dataset.flightId)) row.querySelector("details")?.setAttribute("open", "");
+      if (focused === row.dataset.flightId) row.querySelector("summary")?.focus({ preventScroll: true });
+    });
+  }
+
+  // Request warning preferences
+  $("long-request-minutes").value = String(state.longRequestMinutes);
+  $("long-request-minutes").addEventListener("change", () => {
+    state.longRequestMinutes = Number($("long-request-minutes").value);
+    store.set("longRequestMinutes", String(state.longRequestMinutes));
+    if (state.status) renderStatus(state.status);
+  });
 
   // ------------------------------------------------------------------- cards
   function setCard(key, value, sub, cls) {
@@ -321,7 +480,7 @@
     engine: "Processing and queued are Gufo-wide values from /metrics. The prefill and decode gauges report the engine's latest rate and may read zero while idle. They are not selected-range averages. A dash means the engine did not provide the reading.",
     host: "CPU and RAM come from Linux /proc. AMD GPU busy, VRAM, and GTT come from /sys/class/drm when accessible to the dashboard process. Values are current snapshots and are not stored. A dash means unavailable.",
     active: "Requests currently open through this dashboard proxy. Traffic sent directly to Gufo is not listed here.",
-    test: "Sends one non-streaming Chat Completions request through this dashboard proxy using the current model. Projection Off sends an explicit projection:false; On sends projection:true. Either works on this page's port. The request appears in Activity. If Gufo requires a client API key, use your normal client instead.",
+    test: "Sends one non-streaming Chat Completions request through this dashboard proxy using the current model, or the one picked when several are serving. Projection Off sends an explicit projection:false; On sends projection:true. Either works on this page's port. The request appears in Activity. If Gufo requires a client API key, use your normal client instead.",
   };
   document.querySelectorAll("[data-help]").forEach((button) => button.addEventListener("click", () => {
     $("help-heading").textContent = button.closest(".panel")?.querySelector("h2")?.textContent || "Metric help";
@@ -350,38 +509,152 @@
   // 131072 -> "128K", 1048576 -> "1M"; sizes that are not whole K stay exact.
   function contextLabel(tokens) {
     if (!isNum(tokens) || tokens <= 0) return "Unknown";
-    if (tokens % 1048576 === 0) return `${tokens / 1048576}M`;
-    if (tokens % 1024 === 0) return `${tokens / 1024}K`;
-    return fInt(tokens);
+    let size = fInt(tokens);
+    if (tokens % 1048576 === 0) size = `${tokens / 1048576}M`;
+    else if (tokens % 1024 === 0) size = `${tokens / 1024}K`;
+    return tokens === state.contextInfo?.yarn_profile ? `${size} YaRN` : size;
   }
   const contextOption = (tokens) => {
     const label = contextLabel(tokens);
-    return label === fInt(tokens) ? `${label} tokens` : `${label} · ${fInt(tokens)} tokens`;
+    return tokens % 1024 === 0 ? `${label} · ${fInt(tokens)} tokens` : `${label} tokens`;
   };
+  const sessionsLabel = (n) => `${n} session${n === 1 ? "" : "s"}`;
+  const fitVerdict = (info, tokens, sessions) => info?.fit?.[String(tokens)]?.[String(sessions)] ?? "unknown";
+  const fitSuffix = { fits: "", shared: " · shared memory", refused: " · won't fit", unknown: " · not measured" };
+  // The session count to restart with: the picked one, else the running one,
+  // moved down to the largest that fits when the chosen context refuses it.
+  function sessionsFor(info, tokens) {
+    const counts = (Array.isArray(info?.session_profiles) ? info.session_profiles : []).filter((n) => isNum(n) && n > 0);
+    if (!counts.length) return null;
+    let pick = state.sessionsChoice ?? (counts.includes(info.sessions) ? info.sessions : counts[0]);
+    if (!counts.includes(pick)) pick = counts[0];
+    if (fitVerdict(info, tokens, pick) === "refused") {
+      const ok = counts.filter((n) => fitVerdict(info, tokens, n) !== "refused");
+      pick = ok.length ? ok[ok.length - 1] : pick;
+    }
+    return pick;
+  }
+  function fitNote(info, tokens, sessions) {
+    const verdict = fitVerdict(info, tokens, sessions);
+    const size = info.memory?.per_session_bytes?.[String(tokens)];
+    const free = info.memory?.capacity_bytes;
+    const counts = info.session_profiles || [];
+    const full = counts.filter((n) => fitVerdict(info, tokens, n) === "fits");
+    const ctx = contextLabel(tokens);
+    const est = isNum(size) && isNum(free) ? ` (about ${fBytes(sessions * size)} of ${fBytes(free)} free)` : "";
+    if (verdict === "fits") return sessions === 1 ? `One session holds the full ${ctx} context${est}.` : `Each of the ${sessions} sessions holds the full ${ctx} context${est}.`;
+    if (verdict === "shared") {
+      const most = full.length ? `Only ${sessionsLabel(full[full.length - 1])} fit` : "Not every session fits";
+      const need = isNum(size) && isNum(free) ? ` (all at full context would need ${fBytes(sessions * size)}; ${fBytes(free)} free)` : "";
+      return `${most} at full ${ctx}. With ${sessions}, sessions share their context memory: long requests may wait, or the newest may be stopped to free memory${need}.`;
+    }
+    if (verdict === "refused") return `${sessionsLabel(sessions)} at ${ctx} won't fit in GPU memory; Gufo would not start.`;
+    return "Memory use is not measured yet; Gufo reports it after it loads.";
+  }
+  function renderConfigControls(info) {
+    const configs = (Array.isArray(info.configs) ? info.configs : []).filter((c) => typeof c?.name === "string");
+    $("config-block").hidden = !configs.length;
+    const contextual = info.context_control !== false;
+    $("context-block").hidden = !contextual && info.session_control !== true;
+    $("context-select-wrap").hidden = !contextual;
+    $("context-heading").textContent = contextual ? "Context size" : "Sessions per model";
+    if (!configs.length) return contextual || info.session_control === true;
+    const busy = !!info.switching || state.contextRequesting;
+    const running = configs.find((c) => c.name === info.config);
+    $("config-current").textContent = busy ? "Switching…" : running ? running.label : "No config running";
+    const select = $("config-select");
+    const key = configs.map((c) => `${c.name}=${c.label}`).join("|");
+    if (select.dataset.key !== key) {
+      select.dataset.key = key;
+      select.replaceChildren(...configs.map((c) => new Option(c.label, c.name)));
+    }
+    if (!configs.some((c) => c.name === state.configChoice)) state.configChoice = null;
+    const choice = state.configChoice ?? info.config ?? configs[0].name;
+    select.value = choice;
+    select.disabled = busy;
+    $("config-apply").disabled = busy || choice === info.config;
+    const models = (state.status?.backends || []).filter((backend) => backend.online === true).map((backend) => backend.model).filter(Boolean);
+    $("config-models").textContent = models.length ? `Serving: ${models.join(", ")}` : "";
+    return contextual || info.session_control === true;
+  }
+
   function renderContextControls() {
     const info = state.contextInfo;
     $("context-controls").hidden = !info?.available;
+    const notice = !info?.available ? state.contextError || ""
+      : state.contextError || info.last_error || (info.switching || state.contextRequesting ? "Restarting Gufo…" : "");
+    $("config-notice").textContent = notice;
+    $("config-notice").hidden = !notice;
     if (!info?.available) return;
+    const activeConfig = info.configs?.find((config) => config.name === info.config);
+    const perModelSessions = Object.entries(info.model_sessions || {}).filter(([, count]) => isNum(count));
+    const sessionSummary = perModelSessions.length
+      ? perModelSessions.map(([model, count]) => `${model}: ${sessionsLabel(count)}`).join(" · ")
+      : isNum(info.sessions) ? sessionsLabel(info.sessions) : "";
+    const perModelContexts = Object.entries(info.model_contexts || {}).filter(([, tokens]) => isNum(tokens));
+    const contextSummary = perModelContexts.length
+      ? perModelContexts.map(([model, tokens]) => `${model}: ${contextLabel(tokens)}`).join(" · ")
+      : contextLabel(info.context_tokens);
+    // Per-model context and sessions show on each backend row; the summary names the config.
+    $("config-summary").textContent = activeConfig?.label
+      || (perModelContexts.length > 1 || perModelSessions.length > 1 ? "" : [contextSummary, sessionSummary].filter(Boolean).join(" · "));
+    $("config-summary").title = activeConfig?.label || "Current settings";
+    if (!renderConfigControls(info)) {
+      $("context-feedback").textContent = state.contextError || info.last_error || "Loading a config stops the running servers; dashboard history remains.";
+      return;
+    }
     const current = info.context_tokens;
-    const label = contextLabel(current);
-    const ready = state.status?.online && state.status?.context_length === current;
-    $("context-current").textContent = info.switching || state.contextRequesting ? "Restarting…" : ready ? `${label} active` : current ? `${label} loading…` : "Gufo unavailable";
-    $("context-feedback").textContent = state.contextError || info.last_error || (current && !ready ? "Gufo is loading the model. Dashboard proxying will resume when ready." : "Switching reloads Gufo; dashboard history remains.");
+    const counts = (Array.isArray(info.session_profiles) ? info.session_profiles : []).filter((n) => isNum(n) && n > 0);
+    const hasSessions = counts.length > 0 && info.session_control !== false;
+    const running = sessionSummary ? ` · ${sessionSummary}` : "";
+    const label = contextSummary + running;
+    const engines = Object.values(state.status?.per_model || {});
+    const health = backendHealth(state.status || {}, info);
+    const ready = health.status === "online" && state.status?.online && (engines.length > 1
+      ? engines.every((engine) => engine.online && engine.context_length === current)
+      : state.status?.context_length === current);
+    $("context-current").textContent = info.switching || state.contextRequesting ? "Restarting…" : health.status === "degraded" ? `${label} · degraded` : ready ? `${label} active` : current ? `${label} loading…` : "Gufo unavailable";
+    $("context-feedback").textContent = state.contextError || info.last_error || (health.status === "degraded" ? `${health.ready} of ${health.total} expected models ready.` : current && !ready ? "Gufo is loading the model. Dashboard proxying will resume when ready." : "Switching reloads Gufo; dashboard history remains.");
     const profiles = (Array.isArray(info.profiles) ? info.profiles : []).filter((p) => isNum(p) && p > 0);
     const select = $("context-select");
     // Rebuild only when the advertised list changes, so polling never resets
     // an open dropdown.
-    const key = profiles.join(",");
+    const key = `${profiles.join(",")}/${info.yarn_profile ?? ""}`;
     if (select.dataset.profiles !== key) {
       select.dataset.profiles = key;
       select.replaceChildren(...profiles.map((p) => new Option(contextOption(p), String(p))));
     }
     if (!profiles.includes(state.contextChoice)) state.contextChoice = null;
-    const choice = state.contextChoice ?? (profiles.includes(current) ? current : profiles[0]);
+    const choice = info.context_control === false ? current : (state.contextChoice ?? (profiles.includes(current) ? current : profiles[0]));
     if (choice !== undefined) select.value = String(choice);
     const busy = !!info.switching || state.contextRequesting;
     select.disabled = busy || !profiles.length;
-    $("context-apply").disabled = busy || choice === undefined || choice === current;
+
+    $("sessions-wrap").hidden = !hasSessions;
+    $("context-fit").hidden = !hasSessions || choice === undefined;
+    let sessions = null;
+    if (hasSessions && choice !== undefined) {
+      sessions = sessionsFor(info, choice);
+      const sessionsSelect = $("sessions-select");
+      const verdicts = counts.map((n) => fitVerdict(info, choice, n));
+      const sessionsKey = `${choice}/${counts.join(",")}/${verdicts.join(",")}`;
+      if (sessionsSelect.dataset.key !== sessionsKey) {
+        sessionsSelect.dataset.key = sessionsKey;
+        sessionsSelect.replaceChildren(...counts.map((n, i) => {
+          const option = new Option(`${n}${fitSuffix[verdicts[i]] ?? ""}`, String(n));
+          option.disabled = verdicts[i] === "refused";
+          return option;
+        }));
+      }
+      sessionsSelect.value = String(sessions);
+      sessionsSelect.disabled = busy;
+      const fit = $("context-fit");
+      fit.dataset.verdict = fitVerdict(info, choice, sessions);
+      fit.textContent = health.total > 1 && fitVerdict(info, choice, sessions) === "unknown" ? "Context and sessions apply to each model. Memory fit has not been measured for this pair." : info.context_control === false ? "This session count applies to each model. Memory fit has not been measured for the pair." : fitNote(info, choice, sessions);
+    }
+    const same = choice === current && (!hasSessions || sessions === info.sessions);
+    const refused = hasSessions && fitVerdict(info, choice, sessions) === "refused";
+    $("context-apply").disabled = busy || !isNum(choice) || choice <= 0 || same || refused;
   }
 
   async function refreshContext() {
@@ -389,27 +662,79 @@
       state.contextInfo = await api("/api/context-profile");
       if (state.contextError === "Context control is unavailable.") state.contextError = "";
     } catch {
+      state.contextInfo = { available: false };
       state.contextError = "Context control is unavailable.";
     }
     renderContextControls();
   }
+
+  let requestedConfig = null;
+  $("config-select").addEventListener("change", () => {
+    state.configChoice = $("config-select").value;
+    renderContextControls();
+  });
+  $("config-apply").addEventListener("click", () => {
+    const info = state.contextInfo;
+    const name = $("config-select").value;
+    if (!name || name === info?.config || state.contextRequesting || info?.switching) return;
+    requestedConfig = name;
+    const label = (info.configs || []).find((c) => c.name === name)?.label || name;
+    $("config-dialog-title").textContent = `Load ${label}?`;
+    $("config-dialog").returnValue = "";
+    $("config-dialog").showModal();
+  });
+  $("config-dialog").addEventListener("close", async () => {
+    if ($("config-dialog").returnValue !== "load" || !requestedConfig) return;
+    const name = requestedConfig;
+    requestedConfig = null;
+    state.contextRequesting = true;
+    state.contextError = "";
+    renderContextControls();
+    try {
+      const response = await fetch("/api/model-config", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ config: name }),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(body.detail || `HTTP ${response.status}`);
+      state.configChoice = null;
+      await refreshStatus();
+    } catch (error) {
+      state.contextError = `Load failed: ${error.message}`;
+    } finally {
+      state.contextRequesting = false;
+      await refreshContext();
+    }
+  });
 
   let requestedContext = null;
   $("context-select").addEventListener("change", () => {
     state.contextChoice = Number($("context-select").value);
     renderContextControls();
   });
+  $("sessions-select").addEventListener("change", () => {
+    state.sessionsChoice = Number($("sessions-select").value);
+    renderContextControls();
+  });
   $("context-apply").addEventListener("click", () => {
-    const value = Number($("context-select").value);
-    if (!value || state.contextRequesting || state.contextInfo?.switching || value === state.contextInfo?.context_tokens) return;
-    requestedContext = value;
-    $("context-dialog-title").textContent = `Switch Gufo to ${contextLabel(value)}?`;
+    const info = state.contextInfo;
+    const value = info?.context_control === false ? info.context_tokens : Number($("context-select").value);
+    const sessions = $("sessions-wrap").hidden ? null : Number($("sessions-select").value);
+    if (!value || state.contextRequesting || info?.switching) return;
+    if (value === info?.context_tokens && (sessions === null || sessions === info?.sessions)) return;
+    if (sessions !== null && fitVerdict(info, value, sessions) === "refused") return;
+    requestedContext = { value, sessions };
+    const target = contextLabel(value) + (sessions === null ? "" : ` · ${sessionsLabel(sessions)}`);
+    $("context-dialog-title").textContent = `Switch Gufo to ${target}?`;
+    const shared = sessions !== null && fitVerdict(info, value, sessions) === "shared";
+    $("context-dialog-body").textContent = (info.context_control === false ? "Both models will restart with these settings. Active requests will stop. The dashboard and its history will stay available." : "Gufo will restart and reload the model. Active requests will stop. The dashboard and its history will stay available.")
+      + (shared ? " These sessions will share context memory, so long requests may wait." : "");
     $("context-dialog").returnValue = "";
     $("context-dialog").showModal();
   });
   $("context-dialog").addEventListener("close", async () => {
     if ($("context-dialog").returnValue !== "switch" || !requestedContext) return;
-    const value = requestedContext;
+    const { value, sessions } = requestedContext;
     requestedContext = null;
     state.contextRequesting = true;
     state.contextError = "";
@@ -417,11 +742,12 @@
     try {
       const response = await fetch("/api/context-profile", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ context_tokens: value }),
+        body: JSON.stringify(sessions === null ? { context_tokens: value } : { context_tokens: value, sessions }),
       });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.detail || `HTTP ${response.status}`);
       state.contextChoice = null;
+      state.sessionsChoice = null;
       await refreshStatus();
     } catch (error) {
       state.contextError = `Switch failed: ${error.message}`;
@@ -444,9 +770,35 @@
       $("host-note").textContent = "Host telemetry unavailable.";
     }
   }
+  // Every ready model can be tested. The choice survives refreshes while that model
+  // still serves; otherwise it falls back to the primary model.
+  function testModels(s) {
+    const serving = Object.keys(s.per_model || {});
+    return serving.length ? serving : s.model ? [s.model] : [];
+  }
+  function renderTestModels(s) {
+    const models = testModels(s);
+    if (!models.includes(state.testModel)) state.testModel = models.includes(s.model) ? s.model : models[0] || null;
+    const several = models.length > 1;
+    const select = $("test-model-select");
+    if (select.dataset.models !== models.join("\n")) {
+      select.replaceChildren(...models.map((model) => new Option(model, model)));
+      select.dataset.models = models.join("\n");
+    }
+    select.value = state.testModel || "";
+    $("test-model-wrap").hidden = !several;
+    $("test-model").hidden = several;
+    $("test-model").textContent = state.testModel || "No model loaded";
+    $("test-heading").textContent = several ? "Test a model" : "Test the current model";
+    $("test-send").disabled = state.testPending || !s.online || !state.testModel;
+  }
+  $("test-model-select").addEventListener("change", () => {
+    state.testModel = $("test-model-select").value || null;
+  });
+
   $("test-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    const model = state.status?.model;
+    const model = state.testModel;
     if (!model) return;
     const prompt = $("test-prompt").value.trim();
     if (!prompt) return;
@@ -455,7 +807,7 @@
     const send = $("test-send");
     state.testPending = true;
     send.disabled = true;
-    $("test-result").textContent = `Waiting for Gufo · projection ${projected ? "on" : "off"}…`;
+    $("test-result").textContent = `Waiting for ${model} · projection ${projected ? "on" : "off"}…`;
     try {
       const response = await fetch("/v1/chat/completions", {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -464,12 +816,12 @@
       const body = await response.json();
       if (!response.ok) throw new Error(body.error?.message || body.detail || `HTTP ${response.status}`);
       const content = body.choices?.[0]?.message?.content;
-      $("test-result").textContent = `${projected ? "Projected" : "Plain"} response\n\n${typeof content === "string" ? content : "Gufo returned no text response."}`;
+      $("test-result").textContent = `${model} · ${projected ? "projected" : "plain"} response\n\n${typeof content === "string" ? content : "Gufo returned no text response."}`;
     } catch (error) {
-      $("test-result").textContent = `${projected ? "Projected" : "Plain"} test failed: ${error.message}`;
+      $("test-result").textContent = `${model} · ${projected ? "projected" : "plain"} test failed: ${error.message}`;
     } finally {
       state.testPending = false;
-      send.disabled = !state.status?.online || !state.status?.model;
+      send.disabled = !state.status?.online || !state.testModel;
       loadNewer().catch(() => {});
     }
   });
@@ -482,10 +834,6 @@
     return STAT_HELP[HELP_ALIASES[label] || label];
   }
   const helpTitle = (label) => `title="${esc(statHelp(label))}"`;
-  function chartHelp(text) {
-    // Chart.js tooltips need explicit line breaks to fit inside the canvas.
-    return text.match(/.{1,64}(?:\s|$)|\S+/g).map((line) => line.trim());
-  }
   const MISS_HELP = {
     no_checkpoint: "No usable retained checkpoint was found for this request.",
     prefix_changed: "The prompt prefix changed and Gufo could not reuse a suitable checkpoint.",
@@ -529,11 +877,10 @@
     });
     card.append(button);
   }
-  for (const [id, title, help] of [
-    ["chart-primary", "Requests & generated tokens", "Recorded requests and generated tokens over the selected range. Hover over points for values. Requests sent directly to Gufo are excluded."],
-    ["chart-secondary", "Performance over time", "The selected metric is calculated per model and time bucket. Gaps mean no usable measurements, not zero."],
+  for (const [selector, title, help] of [
+    [".telemetry-panel .chart-controls", "Request telemetry", "Traffic charts count requests completed through the dashboard. Empty intervals are idle. Dashes mark missing measurements. An outlined diamond at the baseline marks too few samples for p95. Hover or use the arrow keys for values and counts. Use Focus to enlarge a chart, zoom in, or inspect a sampled request."],
+    [".perf-legend", "Performance heatmap", "Each cell covers one interval. Rates and TTFT are shaded by that row’s measured range. Percentages use 0 to 100%. Brighter means higher. Decode and prefill use weighted rates. Hatched cells had requests without a measurement. Empty cells were idle."],
   ]) {
-    const panel = $(id).closest(".panel");
     const button = document.createElement("button");
     button.type = "button";
     button.className = "help-btn";
@@ -544,11 +891,10 @@
       $("help-body").textContent = help;
       $("help-dialog").showModal();
     });
-    panel.querySelector(".panel-head").append(button);
+    document.querySelector(selector).append(button);
   }
-  document.querySelectorAll("[data-metric]").forEach((el) => { el.title = statHelp(el.dataset.metric); });
   $("cur-ctx").parentElement.title = statHelp("Context");
-  $("cur-model").parentElement.title = "Model currently loaded in Gufo. Selected-range statistics can also include previously loaded models.";
+  $("cur-model").parentElement.title = "Models currently served by Gufo. Selected-range statistics can also include previously loaded models.";
   $("gufo-version").parentElement.title = "Version of the running Gufo runtime image, read from the image label by the host cache observer. A dash means the observer is not configured or its state file is unavailable.";
   $("status-text").title = "Online means the latest Gufo readiness poll succeeded. Offline means Gufo was not ready or the poll failed.";
   $("refresh-text").title = "Age of the latest successful refresh. Pausing affects dashboard refreshes, not Gufo inference or request recording.";
@@ -556,8 +902,6 @@
   $("c-inflight-sub").title = "Oldest is elapsed time for the longest open proxy request. During prefill, cached / processed / total are token counts from the oldest matching progress event; processed includes cached tokens. Progress is transient and requires the client to request it.";
   const feedHelp = ["Request completion time, or event time for lifecycle entries.", "API endpoint and request flags. Selecting a row opens its measurements.", "Reported prompt tokens → generated tokens. Prompt counts include cached tokens.", statHelp("Decode tok/s"), statHelp("Total duration"), statHelp("HTTP status")];
   document.querySelectorAll(".feed-head > span").forEach((el, i) => { el.title = feedHelp[i]; });
-  $("chart-primary").title = "Recorded requests and reported generated tokens in each time bucket. Hover over a plotted point for its values and explanation.";
-  $("chart-secondary").title = "Selected performance or efficiency metric per model and time bucket. Gaps mean no usable data. Hover over a plotted point for its values and explanation.";
 
   function pctLabel(s) {
     if (state.range !== "all" || !s.percentile_window_start_ms) return "";
@@ -585,7 +929,9 @@
     setCard("prefill", isNum(s.prefill_tps_weighted) ? fTps(s.prefill_tps_weighted) + unit("tok/s") : DASH,
       isNum(s.prefill_tps_p50) ? `p50 ${fTps(s.prefill_tps_p50)}${pl}${cov(s.prefill_n, s.requests)}` : `no prefill data${cov(s.prefill_n, s.requests)}`,
       isNum(s.prefill_tps_weighted) ? "" : "na");
-    let ttftSub = isNum(s.ttft_p95_ms) ? `p95 ${fMs(s.ttft_p95_ms)}${pl}` : "no TTFT data";
+    const tailMinimum = gufoChartModel.tailSamples.ttft_p95_ms;
+    let ttftSub = s.ttft_n >= tailMinimum ? `p95 ${fMs(s.ttft_p95_ms)}${pl}`
+      : s.ttft_n ? `p95 needs ${tailMinimum} samples` : "no TTFT data";
     ttftSub += cov(s.ttft_n, s.requests);
     if (s.ttft_proxy_stream_n && s.ttft_proxy_stream_n < s.ttft_n) ttftSub += ` · ${fPct(s.ttft_proxy_stream_n / s.ttft_n, 0)} proxy`;
     else if (s.ttft_proxy_stream_n && s.ttft_proxy_stream_n === s.ttft_n) ttftSub += " · proxy-measured";
@@ -606,57 +952,44 @@
   Chart.defaults.color = cv("--muted");
   Chart.defaults.font.family = cv("--sans");
   Chart.defaults.font.size = 11;
+  Chart.defaults.set("scale.ticks", { font: { family: cv("--mono") } });
   Chart.defaults.borderColor = cv("--chart-grid");
   Chart.defaults.animation = false;
 
   let lastSpan = 3600000;
-  const timeAxis = () => ({
-    type: "linear",
-    grid: { display: false },
-    ticks: { maxTicksLimit: 7, maxRotation: 0, callback: (v) => fAxisTime(v, lastSpan) },
-  });
-  const tooltipTitle = (items) => (items.length ? fDateTime(items[0].parsed.x) : "");
-
-  const primary = new Chart($("chart-primary"), {
-    data: { datasets: [
-      { type: "bar", label: "requests", data: [], yAxisID: "y", backgroundColor: cv("--chart-bar"), borderWidth: 0, barPercentage: 1, categoryPercentage: 0.9 },
-      { type: "line", label: "generated tokens", data: [], yAxisID: "y1", borderColor: cv("--series-2"), backgroundColor: cv("--series-2"), borderWidth: 2, pointRadius: 1.5, tension: 0.2, spanGaps: false },
-    ] },
-    options: {
-      maintainAspectRatio: false,
-      interaction: { mode: "index", intersect: false },
-      plugins: { legend: { display: false }, tooltip: { callbacks: { title: tooltipTitle,
-        afterLabel: (c) => chartHelp(statHelp(c.datasetIndex === 0 ? "Requests" : "Generated tokens") + " Values are for this time bucket."),
-      } } },
-      scales: {
-        x: timeAxis(),
-        y: { beginAtZero: true, ticks: { precision: 0, maxTicksLimit: 5 }, title: { display: true, text: "Requests" } },
-        y1: { beginAtZero: true, position: "right", grid: { display: false }, ticks: { maxTicksLimit: 5, callback: (v) => fCompact(v) }, title: { display: true, text: "Tokens" } },
-      },
+  let lastTs = null;
+  const observability = createObservability({
+    api, store, esc, isNum, fInt, fCompact, fPct, fTps, fMs, fBytes, fAxisTime, fDateTime,
+    cv, colors: SERIES,
+    onWindow({ zoom, reveal, reload = true }) {
+      if (zoom) resetData();
+      if (reload) resetFeed();
+      if (zoom) refreshData();
+      if (reveal) {
+        document.querySelector(".feed").scrollIntoView({ block: "start" });
+        feedList.focus({ preventScroll: true });
+      }
+    },
+    onRequest(id, flags, origin) {
+      select(id, flags, origin);
+      $("close-detail").focus({ preventScroll: true });
+      $("detail").scrollIntoView({ block: "nearest" });
     },
   });
 
-  const METRIC_FMT = {
-    decode_tps: { label: "Weighted decode per bucket", fmt: fTps },
-    prefill_tps: { label: "Weighted prefill per bucket", fmt: fTps },
+  const PERFORMANCE_METRICS = {
+    decode_tps: { label: "Decode", fmt: (v) => `${fTps(v)} tok/s`, num: fCompact, unit: "tok/s" },
+    prefill_tps: { label: "Prefill", fmt: (v) => `${fTps(v)} tok/s`, num: fCompact, unit: "tok/s" },
     ttft_p50_ms: { label: "TTFT p50", fmt: fMs },
-    draft_acceptance: { label: "draft acceptance", fmt: (v) => fPct(v), pct: true },
-    cache_hit_rate: { label: "cache hit rate", fmt: (v) => fPct(v), pct: true },
+    draft_acceptance: { label: "Draft acceptance", fmt: fPct, num: (v) => String(Math.round(v * 100)), unit: "%", fixed: true },
+    cache_hit_rate: { label: "Cache hit rate", fmt: fPct, num: (v) => String(Math.round(v * 100)), unit: "%", fixed: true },
   };
-  const secondary = new Chart($("chart-secondary"), {
-    type: "line",
-    data: { datasets: [] },
-    options: {
-      maintainAspectRatio: false,
-      interaction: { mode: "nearest", axis: "x", intersect: false },
-      plugins: { legend: { display: false }, tooltip: { callbacks: {
-        title: tooltipTitle,
-        label: (c) => `${c.dataset.label}: ${METRIC_FMT[state.metric].fmt(c.parsed.y)}`,
-        afterLabel: () => chartHelp(statHelp(state.metric) + " Values are for this model and time bucket."),
-      } } },
-      scales: { x: timeAxis(), y: { beginAtZero: true, ticks: { maxTicksLimit: 5 } } },
-    },
-  });
+  // "43–92 tok/s"; TTFT units vary (ms vs s) so each end keeps its own.
+  function perfRange(metric, lo, hi) {
+    if (!metric.unit) return lo === hi ? metric.fmt(hi) : `${metric.fmt(lo)}–${metric.fmt(hi)}`;
+    const sep = metric.unit === "%" ? "" : " ";
+    return lo === hi ? `${metric.num(hi)}${sep}${metric.unit}` : `${metric.num(lo)}–${metric.num(hi)}${sep}${metric.unit}`;
+  }
 
   const themeToggle = $("theme-toggle");
   function renderThemeToggle() {
@@ -668,19 +1001,8 @@
     Chart.defaults.color = cv("--muted");
     Chart.defaults.borderColor = cv("--chart-grid");
     ["--accent", "--series-2", "--series-3", "--warn", "--ok"].forEach((token, i) => { SERIES[i] = cv(token); });
-    primary.data.datasets[0].backgroundColor = cv("--chart-bar");
-    primary.data.datasets[1].borderColor = SERIES[1];
-    primary.data.datasets[1].backgroundColor = SERIES[1];
-    for (const chart of [primary, secondary]) {
-      for (const axis of Object.values(chart.options.scales)) {
-        axis.ticks.color = cv("--muted");
-        axis.grid ||= {};
-        if (axis.grid.display !== false) axis.grid.color = cv("--chart-grid");
-        if (axis.title) axis.title.color = cv("--muted");
-      }
-      chart.update();
-    }
-    renderSecondary();
+    observability.refreshTheme();
+    renderPerformance();
   }
   themeToggle.addEventListener("click", () => {
     const theme = document.documentElement.dataset.theme === "light" ? "dark" : "light";
@@ -691,51 +1013,168 @@
   });
   renderThemeToggle();
 
-  let lastTs = null;
   function renderCharts(ts) {
-    lastTs = ts;
-    lastSpan = ts.end_ms - ts.start_ms;
-    const half = ts.bucket_ms / 2;
-    const xs = ts.t.map((t) => t + half);
-    primary.data.datasets[0].data = xs.map((x, i) => ({ x, y: ts.requests[i] }));
-    primary.data.datasets[1].data = xs.map((x, i) => ({ x, y: ts.requests[i] ? ts.generated_tokens[i] : null }));
-    for (const ax of [primary.options.scales.x, secondary.options.scales.x]) {
-      ax.min = ts.start_ms; ax.max = ts.end_ms;
-    }
-    primary.update();
-    renderSecondary();
-  }
-  function renderSecondary() {
-    if (!lastTs) return;
-    const m = METRIC_FMT[state.metric];
-    const half = lastTs.bucket_ms / 2;
-    const names = Object.keys(lastTs.per_model).sort();
-    secondary.data.datasets = names.map((name, i) => ({
-      label: name,
-      data: lastTs.t.map((t, j) => ({ x: t + half, y: lastTs.per_model[name][state.metric][j] })),
-      borderColor: SERIES[i % SERIES.length],
-      backgroundColor: SERIES[i % SERIES.length],
-      borderWidth: 2,
-      pointRadius: 2,
-      pointHoverRadius: 4,
-      pointHitRadius: 10,
-      spanGaps: false,
-      tension: 0.15,
+    observability.render(ts);
+    const startMs = ts.source === "rollup" ? ts.start_ms : ts.window_start_ms;
+    const endMs = ts.window_end_ms;
+    const buckets = ts.t.map((bucket) => ({
+      start: Math.max(startMs, bucket),
+      end: Math.min(bucket + ts.bucket_ms, endMs),
     }));
-    secondary.options.scales.y.ticks.callback = m.pct ? (v) => Math.round(v * 100) + "%" : (v) => (m.fmt === fMs ? fMs(v) : fCompact(v));
-    secondary.options.scales.y.max = m.pct ? 1 : undefined;
-    secondary.update();
-    const legend = $("secondary-legend");
-    legend.title = statHelp(state.metric) + " Daily indicates daily rollups; gaps mean no usable data in that bucket.";
-    legend.innerHTML = names.length > 1 || !state.model
-      ? names.map((n, i) => `<i class="sw" style="background:${SERIES[i % SERIES.length]}"></i>${esc(n.length > 24 ? n.slice(0, 22) + "…" : n)}`).join(" ")
-      : `<span>${esc(m.label)}${lastTs.source === "rollup" ? " · daily" : ""}</span>`;
+    lastTs = { ...ts, start_ms: startMs, end_ms: endMs, buckets };
+    lastSpan = endMs - startMs;
+    const minutes = ts.bucket_ms / 60000;
+    const interval = minutes % 1440 === 0 ? `${minutes / 1440} d` :
+      minutes % 60 === 0 ? `${minutes / 60} h` : minutes >= 1 ? `${minutes} min` : `${ts.bucket_ms / 1000} s`;
+    $("chart-interval-caption").textContent = `${interval} intervals`;
+    renderPerformance();
   }
+  // Performance heatmap: one row per metric (per model when several), one
+  // cell per interval, shaded against that row's own 0..max scale. Sparse
+  // traffic leaves most intervals empty, which bars and lines both draw
+  // badly; cells keep "idle" and "requests but no metric" visibly distinct.
+  const perfGrid = $("perf-grid");
+  const perfTip = $("perf-tip");
+  let perfRows = [];
+  let perfHover = -1;
+  function cellShade(color, t) {
+    return `color-mix(in srgb, ${color} ${Math.round(18 + 82 * Math.max(0, Math.min(1, t)))}%, transparent)`;
+  }
+  function renderPerformance() {
+    if (!lastTs || $("heatmap-diagnostic").hidden || !$("heatmap-diagnostic").open) return;
+    const names = Object.keys(lastTs.per_model).sort();
+    const many = names.length > 1;
+    const { buckets } = lastTs;
+    perfRows = [];
+    const summary = [];
+    const totalMs = lastTs.end_ms - lastTs.start_ms || 1;
+    const rowEls = Object.entries(PERFORMANCE_METRICS).map(([key, metric]) => {
+      const group = names.map((name, i) => ({
+        key, metric, name,
+        values: lastTs.per_model[name][key] || [],
+        requests: many ? (lastTs.per_model[name].requests || []) : lastTs.requests,
+        color: many ? SERIES[i % SERIES.length] : SERIES[0],
+      }));
+      perfRows.push(...group);
+      // One scale per metric, shared by every model's sub-row. Percentages
+      // shade on a fixed 0–100%; rates and latency on the measured range so
+      // variation is visible.
+      const measured = group.flatMap((r) => r.values.filter(isNum));
+      const lo = measured.length ? Math.min(...measured) : null;
+      const hi = measured.length ? Math.max(...measured) : null;
+      const [d0, d1] = metric.fixed ? [0, 1] : [lo, hi];
+      const el = document.createElement("div");
+      el.className = "perf-row";
+      const label = document.createElement("div");
+      label.className = "perf-label";
+      const range = document.createElement("small");
+      range.textContent = measured.length ? perfRange(metric, lo, hi) : "No data";
+      summary.push(`${metric.label}: ${range.textContent}.`);
+      label.append(metric.label, range);
+      const stack = document.createElement("div");
+      stack.className = "perf-stack";
+      for (const row of group) {
+        const cells = document.createElement("div");
+        cells.className = "perf-cells";
+        if (many) cells.title = row.name;
+        buckets.forEach(({ start, end }, j) => {
+          const cell = document.createElement("span");
+          cell.style.flexGrow = (end - start) / totalMs * 1000;
+          const v = row.values[j];
+          if (isNum(v)) cell.style.background = cellShade(row.color, d1 > d0 ? (v - d0) / (d1 - d0) : 1);
+          else cell.dataset.cell = row.requests[j] ? "missing" : "idle";
+          cells.append(cell);
+        });
+        stack.append(cells);
+      }
+      el.append(label, stack);
+      return el;
+    });
+    const axis = document.createElement("div");
+    axis.className = "perf-row perf-axis";
+    const ticks = document.createElement("div");
+    ticks.className = "perf-ticks";
+    const n = Math.max(1, Math.min(4, Math.floor((perfGrid.clientWidth - 126) / 80)));
+    for (let k = 0; k <= n; k++) {
+      const tick = document.createElement("span");
+      tick.style.left = `${(k / n) * 100}%`;
+      tick.dataset.edge = k === 0 ? "start" : k === n ? "end" : "";
+      tick.textContent = fAxisTime(lastTs.start_ms + (totalMs * k) / n, lastSpan);
+      ticks.append(tick);
+    }
+    const cursor = document.createElement("div");
+    cursor.className = "perf-cursor";
+    cursor.id = "perf-cursor";
+    axis.append(document.createElement("div"), ticks);
+    perfGrid.replaceChildren(...rowEls, axis, cursor);
+    perfHover = -1;
+    perfTip.hidden = true;
+    cursor.hidden = true;
+
+    let measured = 0, missing = 0, idle = 0;
+    buckets.forEach((_, j) => {
+      if (!lastTs.requests[j]) idle++;
+      else if (perfRows.some((r) => isNum(r.values[j]))) measured++;
+      else missing++;
+    });
+    $("perf-summary").textContent = summary.join(" ")
+      + ` Intervals: ${fInt(measured)} measured, ${fInt(missing)} with requests but no metric, ${fInt(idle)} idle.`;
+    $("perf-models").innerHTML = many
+      ? names.map((name, i) => `<span class="legend-key" title="${esc(name)}"><i class="sw" aria-hidden="true" style="background:${SERIES[i % SERIES.length]}"></i>${esc(name.length > 18 ? name.slice(0, 17) + "…" : name)}</span>`).join("")
+      : "";
+  }
+  $("heatmap-diagnostic").addEventListener("toggle", renderPerformance);
+  $("chart-mode").addEventListener("click", renderPerformance);
+  function perfIndexAt(clientX) {
+    const cells = perfGrid.querySelector(".perf-cells");
+    if (!cells || !lastTs) return -1;
+    const kids = cells.children;
+    for (let j = 0; j < kids.length; j++) {
+      const r = kids[j].getBoundingClientRect();
+      if (clientX >= r.left && clientX < r.right) return j;
+    }
+    return -1;
+  }
+  perfGrid.addEventListener("pointermove", (e) => {
+    const j = perfIndexAt(e.clientX);
+    const cursor = $("perf-cursor");
+    if (j < 0) { perfTip.hidden = true; if (cursor) cursor.hidden = true; perfHover = -1; return; }
+    const gridBox = perfGrid.getBoundingClientRect();
+    const cellBox = perfGrid.querySelector(".perf-cells").children[j].getBoundingClientRect();
+    cursor.hidden = false;
+    cursor.style.left = `${cellBox.left - gridBox.left}px`;
+    cursor.style.width = `${Math.max(2, cellBox.width)}px`;
+    if (j !== perfHover) {
+      perfHover = j;
+      const { start, end } = lastTs.buckets[j];
+      const reqs = lastTs.requests[j];
+      const many = perfRows.some((r) => r.name !== perfRows[0].name);
+      const lines = perfRows.map((r) => {
+        const v = r.values[j];
+        const name = many ? `${esc(r.name.length > 18 ? r.name.slice(0, 17) + "…" : r.name)} · ` : "";
+        return `<div><span>${name}${esc(r.metric.label)}</span><b>${isNum(v) ? esc(r.metric.fmt(v)) : DASH}</b></div>`;
+      }).join("");
+      perfTip.innerHTML = `<div class="perf-tip-h">${esc(fDateTime(start))}<br><span>to ${esc(fDateTime(end))} · ${reqs ? `${fInt(reqs)} req` : "idle"}</span></div>${lines}`;
+    }
+    perfTip.hidden = false;
+    const host = perfGrid.parentElement.getBoundingClientRect();
+    const tipW = perfTip.offsetWidth;
+    let x = e.clientX - host.left + 14;
+    if (x + tipW > host.width) x = e.clientX - host.left - tipW - 14;
+    perfTip.style.left = `${Math.max(0, x)}px`;
+    perfTip.style.top = `${Math.max(0, e.clientY - host.top - 20)}px`;
+  });
+  perfGrid.addEventListener("pointerleave", () => {
+    perfTip.hidden = true;
+    const cursor = $("perf-cursor");
+    if (cursor) cursor.hidden = true;
+    perfHover = -1;
+  });
 
   function setupTabs(containerId, attr, key, onChange) {
     const box = $(containerId);
     const isTablist = box.getAttribute("role") === "tablist";
-    const panel = containerId === "chart-tabs" ? $("chart-secondary").parentElement : containerId === "insight-tabs" ? $("insight-body") : null;
+    const panel = isTablist ? $("insight-body") : null;
     if (panel) { panel.id ||= `${containerId}-panel`; panel.setAttribute("role", "tabpanel"); }
     const sync = () => box.querySelectorAll("button").forEach((b) => {
       const on = b.dataset[attr] === state[key];
@@ -769,7 +1208,12 @@
     });
     sync();
   }
-  setupTabs("chart-tabs", "metric", "metric", renderSecondary);
+  $("chart-interval").value = state.chartInterval;
+  $("chart-interval").addEventListener("change", (event) => {
+    state.chartInterval = event.target.value;
+    store.set("chartInterval", state.chartInterval);
+    refreshData();
+  });
 
   // ---------------------------------------------------------------- insights
   let spec = null, cache = null, projection = null;
@@ -890,23 +1334,24 @@
     } else {
       const s = state.status;
       if (!s) { body.innerHTML = ""; return; }
-      const c = s.counters || {};
+      const engine = state.model ? s.per_model?.[state.model] || s : s;
+      const c = engine.counters || {};
       const u = s.unattributed || {};
       const p = s.pipeline || {};
       let un = DASH, unNote = "";
-      if (!u.available) unNote = "Waiting for an idle moment to take a baseline.";
+      if (!u.available) unNote = Object.keys(s.per_model || {}).length ? "Unattributed-token estimates are unavailable with multiple backends." : "Waiting for an idle moment to take a baseline.";
       else if (s.in_flight.count > 0 || s.upstream_requests?.processing > 0 || s.upstream_requests?.deferred > 0 || p.queue_size > 0) unNote = "Hidden while requests or statistics are pending.";
       else if (u.visible) {
         un = `${fInt(u.prompt_tokens)} prompt / ${fInt(u.completion_tokens)} gen`;
         unNote = "Likely direct :8080 traffic. Other explanations: dropped or failed stats rows, cancelled requests, requests still in flight.";
       } else un = "none";
       body.innerHTML = kvRows([
-        ["prompt_tokens_total", fInt(c.prompt), `Gufo's prompt-token counter since the engine counter was reset, including direct and proxied traffic. ${s.prompt_counter_excludes_cached ? "Counts newly prefilled tokens only; cached tokens are excluded." : "Counts full prompt tokens, including cached tokens."}`],
+        ["prompt_tokens_total", fInt(c.prompt), `Gufo's prompt-token counter since the engine counter was reset, including direct and proxied traffic. ${engine.prompt_counter_excludes_cached ? "Counts newly prefilled tokens only; cached tokens are excluded." : "Counts full prompt tokens, including cached tokens."}`],
         ["tokens_predicted_total", fInt(c.predicted)],
-        ["Gufo requests processing", fInt(s.upstream_requests?.processing)],
-        ["Gufo requests deferred", fInt(s.upstream_requests?.deferred)],
-        ["Last prefill tok/s (Gufo)", fTps(s.gauges?.last_request_prefill_tps)],
-        ["Last decode tok/s (Gufo)", fTps(s.gauges?.last_request_decode_tps)],
+        ["Gufo requests processing", fInt(engine.upstream_requests?.processing)],
+        ["Gufo requests deferred", fInt(engine.upstream_requests?.deferred)],
+        ["Last prefill tok/s (Gufo)", fTps(engine.gauges?.last_request_prefill_tps)],
+        ["Last decode tok/s (Gufo)", fTps(engine.gauges?.last_request_decode_tps)],
         ["Unattributed Gufo tokens", un, statHelp("Unattributed Gufo tokens") + (u.available ? ` Baseline: ${fDateTime(u.baseline_ms)}.` : "")],
         ["In flight", fInt(s.in_flight.count)],
         ["Baseline", u.available ? esc(fDateTime(u.baseline_ms)) : "waiting for idle"],
@@ -961,6 +1406,8 @@
     if (it.cache_hit === 1) badges.push(`<span class="badge hit" title="${esc(statHelp("Result"))}${hitShare !== null ? ` ${hitShare}% of this prompt's tokens were reused from cache.` : ""}">HIT${hitShare !== null ? ` ${hitShare}%` : ""}</span>`);
     else if (it.cache_hit === 0) badges.push(`<span class="badge miss" ${helpTitle("Result")}>MISS</span>`);
     if (it.error_code) badges.push(`<span class="badge err" ${helpTitle("Error code")}>${esc(it.error_code)}</span>`);
+    const outliers = observability.outliers(it.id);
+    if (outliers.length) badges.push(`<span class="badge outlier" title="${esc(outliers.join(" · "))}">OUTLIER</span>`);
     const ep = ENDPOINT_SHORT[it.endpoint] || it.endpoint;
     const tok = isNum(it.prompt_tokens) || isNum(it.completion_tokens)
       ? `${fCompact(it.prompt_tokens)}<span class="arrow">→</span>${fCompact(it.completion_tokens)}` : DASH;
@@ -973,6 +1420,7 @@
       + statusDot(it) + `</button></div>`;
   }
   function renderFeed() {
+    renderActiveActivity();
     const f = state.feed;
     $("feed-endpoint-label").textContent = state.model ? "endpoint" : "endpoint · model";
     feedList.classList.toggle("all-models", !state.model);
@@ -983,7 +1431,7 @@
     else if (!f.items.length && f.done) {
       const filtered = state.filter !== "all" || !!state.model;
       const filterLabel = { errors: "errors", vision: "vision requests", streaming: "streaming requests", all: "requests", content: "requests with content", partial: "incomplete captures", projection: "projected requests" }[state.filter];
-      html += filtered ? `<p class="empty">No ${filterLabel} match ${state.model ? "this model and filter" : "this filter"}.<br>Try another model or activity filter.</p>` : `<p class="empty">No activity yet.<br>Send requests to <code>${esc(proxyUrl)}</code> to start recording.</p>`;
+      html += Object.keys(observability.activity).length ? `<p class="empty">No Activity entries match the chart selection and current filters.</p>` : filtered ? `<p class="empty">No ${filterLabel} match ${state.model ? "this model and filter" : "this filter"}.<br>Try another model or activity filter.</p>` : `<p class="empty">No activity yet.<br>Send requests to <code>${esc(proxyUrl)}</code> to start recording.</p>`;
     }
     else if (f.loading) html += `<div class="feed-more">loading…</div>`;
     else if (f.done) html += `<div class="feed-more">end of retained history</div>`;
@@ -994,7 +1442,7 @@
     if (hadFocus && !feedList.contains(document.activeElement)) feedList.focus({ preventScroll: true });
   }
   function feedParams(extra) {
-    const p = new URLSearchParams({ filter: state.filter, ...extra });
+    const p = new URLSearchParams({ filter: state.filter, ...observability.activity, ...extra });
     if (state.model) p.set("model", state.model);
     return p.toString();
   }
@@ -1078,12 +1526,12 @@
   });
   setupTabs("feed-filter", "filter", "filter", resetFeed);
   $("errors-card").addEventListener("click", () => {
-    $("feed-filter").querySelector('[data-filter="errors"]').click();
-    document.querySelector(".feed").scrollIntoView({ behavior: "smooth", block: "start" });
+    observability.inspectErrors(state.range);
   });
 
   // ------------------------------------------------------------------ detail
   const detail = $("detail");
+  let detailOrigin = null;
   function closeDetail(returnFocus = true) {
     state.selectedId = null;
     detail.hidden = true;
@@ -1095,13 +1543,15 @@
     $("detail-body").innerHTML = `<p class="empty">Select a request to inspect its timings, tokens, and scheduler metrics.<br><span class="muted">Text capture is optional. Open Content to inspect a captured question and answer.</span></p>`;
     $("close-detail").hidden = true;
     feedList.querySelectorAll(".feed-row.sel").forEach((r) => { r.classList.remove("sel"); r.setAttribute("aria-pressed", "false"); });
-    if (returnFocus) feedList.focus({ preventScroll: true });
+    if (returnFocus) (detailOrigin?.isConnected && detailOrigin.getClientRects().length ? detailOrigin : feedList).focus({ preventScroll: true });
+    detailOrigin = null;
   }
   $("close-detail").addEventListener("click", () => closeDetail());
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && state.selectedId !== null && !$("clear-dialog").open) { e.preventDefault(); closeDetail(); }
   });
-  async function select(id) {
+  async function select(id, flags = observability.outliers(id), origin = null) {
+    detailOrigin = origin;
     state.selectedId = id;
     detail.hidden = false;
     if (matchMedia("(max-width: 900px)").matches) detail.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1116,7 +1566,7 @@
     $("close-detail").hidden = false;
     try {
       const r = await api(`/api/requests/${id}`);
-      if (state.selectedId === id) renderDetail(r);
+      if (state.selectedId === id) renderDetail(r, flags);
     } catch (e) {
       if (state.selectedId !== id) return;
       $("detail-body").innerHTML = `<p class="empty" role="status">${e.message === "404" ? "Request not found (pruned or cleared)." : "Request could not be loaded. Return to activity and select it to retry."}</p>`;
@@ -1226,7 +1676,7 @@
     return `<div class="ctxbar tokbar" role="img" aria-label="Prompt composition: ${fInt(cached)} tokens from cache, ${fInt(prefilled)} prefilled, of ${fInt(prompt)} prompt tokens." title="${esc(help)}"><div class="tk-c" style="width:${cw}%"></div><div class="tk-p" style="width:${pw}%"></div></div>`
       + `<div class="note" ${helpTitle("Prompt composition")}><span class="tkc-t">${fInt(cached)}</span> from cache + <span class="tkp-t">${fInt(prefilled)}</span> prefilled = ${fInt(prompt)} prompt</div>`;
   }
-  function renderDetail(r) {
+  function renderDetail(r, flags = []) {
     $("detail-id").textContent = `#${r.id}`;
     const acc = isNum(r.draft_tokens) && r.draft_tokens > 0 && isNum(r.draft_tokens_accepted) ? r.draft_tokens_accepted / r.draft_tokens : null;
     const ctx = isNum(r.context_used_pct) && isNum(r.context_length)
@@ -1239,6 +1689,7 @@
       <div class="status-line"><span class="mono" title="API endpoint used by this request.">${esc(r.endpoint)}</span><span ${helpTitle("HTTP status")}>HTTP ${fInt(r.http_status)}</span>
         ${r.is_streaming ? `<span class="badge" ${helpTitle("Streaming")}>STREAM</span>` : ""}${r.is_vision ? `<span class="badge" ${helpTitle("Vision / images")}>VISION ×${esc(r.image_count)}</span>` : ""}${r.projection === true ? `<span class="badge proj" ${helpTitle("Projection")}>PROJ</span>` : ""}
         <span class="muted" title="Time when the proxy received this request.">${fDateTime(r.started_at_ms)}</span></div>
+      ${flags.length ? `<p class="request-outlier" title="Flagged beyond three interquartile ranges within the sampled model cohort (at least 20 measurements). TTFT is grouped by measurement source.">Outlier in displayed requests · ${esc(flags.join(" · "))}</p>` : ""}
       ${timelineHtml(r)}
       <div class="detail-grid">
         ${section("Identity / status", [
@@ -1250,7 +1701,8 @@
           ...(typeof r.projection === "boolean" ? [["Projection", r.projection ? "On" : "Off"]] : []), ["TTFT source", esc(r.ttft_source || DASH)]])}
         ${section("Tokens", [
           ["Prompt", fInt(r.prompt_tokens)], ["Cached", fInt(r.cached_tokens)], ["Prefilled", fInt(r.prefill_tokens)],
-          ["Generated", fInt(r.completion_tokens)], ["Reasoning", fInt(r.reasoning_tokens)]], promptBar(r) + ctx)}
+          ["Generated", fInt(r.completion_tokens)], ["Reasoning", fInt(r.reasoning_tokens)],
+          ["Context capacity", fInt(r.context_length)], ["Cached prompt share", r.prompt_tokens > 0 && isNum(r.cached_tokens) ? fPct(r.cached_tokens / r.prompt_tokens) : DASH]], promptBar(r) + ctx)}
         ${section("Speed", [
           ["Prefill tok/s", fTps(r.prompt_tokens_per_second)], ["Decode tok/s", fTps(r.completion_tokens_per_second)],
           ["Mean inter-token", fMs(r.mean_inter_token_ms)], ["Max inter-token", fMs(r.max_inter_token_ms)],
@@ -1286,6 +1738,10 @@
       state.range = b.dataset.range;
       store.set("range", state.range);
       sync();
+      if (Object.keys(observability.activity).length) {
+        observability.clearWindow();
+        resetFeed();
+      }
       resetData();
       refreshData();
     });
@@ -1296,7 +1752,9 @@
   const modelSel = $("model-filter");
   $("choose-model").addEventListener("click", () => { modelSel.focus(); });
   modelSel.addEventListener("change", () => {
+    state.modelAutomatic = false;
     state.model = modelSel.value || "";
+    observability.clearDrilldown();
     resetData();
     refreshData();
     resetFeed();
@@ -1305,9 +1763,16 @@
   async function refreshModels() {
     const res = await api("/api/models");
     const names = res.models;
-    if (state.model === null) state.model = res.current || "";
+    const serving = res.serving || (res.current ? [res.current] : []);
+    const previous = state.model;
+    if (state.modelAutomatic) state.model = serving.length > 1 ? "" : res.current || "";
+    if (previous !== null && previous !== state.model) {
+      observability.clearDrilldown();
+      resetData();
+      resetFeed();
+    }
     if (state.model && !names.includes(state.model)) names.push(state.model);
-    const opts = [`<option value="">All models</option>`].concat(names.map((n) => `<option value="${esc(n)}"${n === res.current ? " data-current" : ""}>${esc(n)}${n === res.current ? " (current)" : ""}</option>`));
+    const opts = [`<option value="">All models</option>`].concat(names.map((n) => `<option value="${esc(n)}"${n === res.current ? " data-current" : ""}>${esc(n)}${serving.includes(n) ? " (serving)" : ""}</option>`));
     const html = opts.join("");
     if (modelSel.dataset.html !== html) { modelSel.innerHTML = html; modelSel.dataset.html = html; }
     modelSel.value = state.model;
@@ -1326,6 +1791,7 @@
 
   // ---------------------------------------------------------------- refresh
   function resetData() {
+    observability.invalidate();
     state.dataGeneration++;
     state.updatingSelection = true;
     document.querySelector("main").classList.add("data-stale");
@@ -1343,14 +1809,20 @@
     } catch {
       $("status-dot").className = "dot dot-unknown";
       $("status-text").textContent = "dashboard unreachable";
+      $("status-text").className = "";
+      $("status-text").title = "";
     }
   }
   async function refreshData() {
     const generation = ++state.dataGeneration;
     const q = qs();
+    const window = observability.window;
+    const dailyView = state.range === "24h" && !window;
+    $("chart-interval-control").hidden = !dailyView;
+    $("chart-interval-caption").hidden = dailyView;
     const [s, ts, sp, ca, pr] = await Promise.allSettled([
       api("/api/summary?" + q),
-      api("/api/timeseries?" + qs({ bucket: "auto" })),
+      api("/api/timeseries?" + qs({ bucket: dailyView ? state.chartInterval : "auto", ...window })),
       api("/api/speculative?" + q),
       api("/api/cache?" + q),
       api("/api/projection?" + q),

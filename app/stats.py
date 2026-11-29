@@ -25,6 +25,13 @@ RANGES_MS: dict[str, int | None] = {
     "30d": 30 * 86_400_000,
     "all": None,
 }
+MAX_TIMESERIES_BUCKETS = 10_000
+
+
+class TooManyBuckets(ValueError):
+    """The requested chart would exceed the response allocation limit."""
+
+
 BUCKETS_MS = (
     10_000,
     30_000,
@@ -42,11 +49,32 @@ BUCKETS_MS = (
     86_400_000,
     7 * 86_400_000,
 )
+_REQUEST_SERIES_AVG = (
+    "context_used_pct",
+    "context_length",
+    "cache_restore_bytes",
+    "cache_common_prefix_tokens",
+    "queue_ms",
+    "mean_inter_token_ms",
+    "max_inter_token_ms",
+    "proxy_ttfb_ms",
+    "queue_depth_at_submit",
+    "client_queue_depth_at_submit",
+    "resident_requests_at_admission",
+    "requested_logical_concurrency",
+    "physical_execution_width",
+    "prefill_chunks",
+)
+_REQUEST_SERIES_SELECT = ", ".join(
+    f"AVG({name}) AS {name}, COUNT({name}) AS {name}_n" for name in _REQUEST_SERIES_AVG
+)
+
+_COUNTED_ERROR = "(http_status >= 400 OR error_code = 'upstream_unreachable')"
 
 # Raw-row equivalents of daily_rollup columns (see db.rollup_contribution).
 AGG_SQL = {
     "requests": "COUNT(*)",
-    "errors": "SUM(CASE WHEN http_status >= 400 OR error_code = 'upstream_unreachable' THEN 1 ELSE 0 END)",
+    "errors": f"SUM(CASE WHEN {_COUNTED_ERROR} THEN 1 ELSE 0 END)",
     "cancelled": "SUM(CASE WHEN finish_reason = 'client_cancelled' THEN 1 ELSE 0 END)",
     "streaming": "SUM(CASE WHEN is_streaming THEN 1 ELSE 0 END)",
     "vision": "SUM(CASE WHEN is_vision THEN 1 ELSE 0 END)",
@@ -89,9 +117,12 @@ _ROLLUP_SELECT = (
 
 def percentile(values: list[float], p: float) -> float | None:
     """Linear-interpolated percentile (p in 0..100)."""
-    if not values:
+    return _sorted_percentile(sorted(values), p)
+
+
+def _sorted_percentile(s: list[float], p: float) -> float | None:
+    if not s:
         return None
-    s = sorted(values)
     if len(s) == 1:
         return s[0]
     k = (len(s) - 1) * p / 100.0
@@ -304,47 +335,75 @@ def pick_bucket(span_ms: int, bucket: str) -> int:
 
 
 def timeseries(
-    conn: sqlite3.Connection, range_: str, model: str | None, now: int, bucket: str = "auto"
+    conn: sqlite3.Connection,
+    range_: str,
+    model: str | None,
+    now: int,
+    bucket: str = "auto",
+    *,
+    window: tuple[int, int] | None = None,
 ) -> dict[str, Any]:
-    start, end = resolve_range(range_, now)
+    start, end = window or resolve_range(range_, now)
+    first_raw = _window_start(conn, model)
+    rollup_where, rollup_params = ("", []) if model is None else (" WHERE model = ?", [model])
+    first_rollup, last_rollup = conn.execute(
+        f"SELECT MIN(first_ms), MAX(last_ms) FROM daily_rollup{rollup_where}", rollup_params
+    ).fetchone()
+    archived = first_rollup is not None and (first_raw is None or first_rollup < first_raw)
     source = "raw"
     if start is None:
-        first_raw = _window_start(conn, model)
-        where, params = ("", []) if model is None else (" WHERE model = ?", [model])
-        row = conn.execute(f"SELECT MIN(first_ms) FROM daily_rollup{where}", params).fetchone()
-        first_rollup = row[0] if row else None
-        if first_rollup is not None and (first_raw is None or first_rollup < first_raw):
+        if archived:
             source = "rollup"  # raw rows were pruned: fall back to daily sums
-            start = first_rollup
-        else:
-            start = first_raw if first_raw is not None else now - 3_600_000
+        start = first_rollup if archived else first_raw
+        if start is None:
+            start = now - 3_600_000
     size = 86_400_000 if source == "rollup" else pick_bucket(max(end - start, 1), bucket)
+    if source == "raw" and bucket == "auto" and (end - start) // size > 240:
+        size = math.ceil((end - start) / 240)
     t0 = (start // size) * size
-    n = int((end - t0) // size) + 1
+    last = end - 1 if window else end
+    n = (last - t0) // size + 1
+    if n > MAX_TIMESERIES_BUCKETS:
+        raise TooManyBuckets(
+            f"time series exceeds {MAX_TIMESERIES_BUCKETS} buckets; "
+            "use a larger bucket, auto bucketing, or a shorter window"
+        )
     xs = [t0 + i * size for i in range(n)]
 
     per_model: dict[str, dict[int, dict[str, Any]]] = {}
     ttft_vals: dict[tuple[str, int], list[float]] = {}
+    decode_vals: dict[tuple[str, int], list[float]] = {}
     if source == "raw":
-        where, params = _where(t0, end, model)
-        rows = conn.execute(
-            f"SELECT model, (completed_at_ms - ?) / ? AS b, {_AGG_SELECT} "
+        where, params = _where(start, last, model)
+        for r in conn.execute(
+            f"SELECT model, (completed_at_ms - ?) / ? AS b, {_AGG_SELECT}, "
+            "COUNT(completion_tokens) AS generated_n, COUNT(prompt_tokens) AS prompt_n, "
+            "COUNT(cached_tokens) AS cached_n, COUNT(reasoning_tokens) AS reasoning_n, "
+            "COUNT(CASE WHEN prompt_tokens > 0 AND cached_tokens IS NOT NULL THEN 1 END) AS cache_share_n, "
+            "COUNT(CASE WHEN completion_tokens > 0 AND decode_ms > 0 THEN 1 END) AS weighted_decode_n, "
+            "COUNT(CASE WHEN prefill_tokens > 0 AND prefill_ms > 0 THEN 1 END) AS prefill_n, "
+            "COUNT(CASE WHEN draft_tokens > 0 AND draft_tokens_accepted IS NOT NULL THEN 1 END) AS acceptance_n, "
+            f"{_REQUEST_SERIES_SELECT} "
             f"FROM request_stats{where} GROUP BY model, b",
             [t0, size, *params],
-        ).fetchall()
-        for r in rows:
+        ):
             per_model.setdefault(r["model"] or "", {})[int(r["b"])] = dict(r)
         for r in conn.execute(
-            f"SELECT model, (completed_at_ms - ?) / ? AS b, ttft_ms "
-            f"FROM request_stats{where} AND ttft_ms IS NOT NULL",
+            f"SELECT model, (completed_at_ms - ?) / ? AS b, ttft_ms, completion_tokens_per_second "
+            f"FROM request_stats{where} AND (ttft_ms IS NOT NULL OR completion_tokens_per_second IS NOT NULL)",
             [t0, size, *params],
         ):
-            ttft_vals.setdefault((r["model"] or "", int(r["b"])), []).append(r["ttft_ms"])
+            measurement_key = (r["model"] or "", int(r["b"]))
+            if r["ttft_ms"] is not None:
+                ttft_vals.setdefault(measurement_key, []).append(r["ttft_ms"])
+            if r["completion_tokens_per_second"] is not None:
+                decode_vals.setdefault(measurement_key, []).append(
+                    r["completion_tokens_per_second"]
+                )
     else:
-        where, params = ("", []) if model is None else (" WHERE model = ?", [model])
         rows = conn.execute(
-            f"SELECT day, model, {', '.join(ROLLUP_FIELDS)}, latency_max FROM daily_rollup{where}",
-            params,
+            f"SELECT day, model, {', '.join(ROLLUP_FIELDS)}, latency_max FROM daily_rollup{rollup_where}",
+            rollup_params,
         ).fetchall()
         for r in rows:
             day_ms = _day_ms(r["day"])
@@ -352,7 +411,25 @@ def timeseries(
             if 0 <= b < n:
                 per_model.setdefault(r["model"], {})[b] = dict(r)
 
-    totals = {k: [0] * n for k in ("requests", "errors", "prompt_tokens", "generated_tokens")}
+    totals = {
+        k: [0] * n
+        for k in (
+            "requests",
+            "errors",
+            "cancelled",
+            "streaming",
+            "vision",
+            "prompt_tokens",
+            "generated_tokens",
+            "cached_tokens",
+            "reasoning_tokens",
+        )
+    }
+    coverage = (
+        {k: [0] * n for k in ("generated_n", "prompt_n", "cached_n", "reasoning_n")}
+        if source == "raw"
+        else {}
+    )
     series: dict[str, dict[str, list[float | None]]] = {}
     for name, buckets in per_model.items():
         s: dict[str, list[float | None]] = {
@@ -363,8 +440,31 @@ def timeseries(
                 "prefill_tps",
                 "ttft_avg_ms",
                 "ttft_p50_ms",
+                "ttft_p95_ms",
+                "ttft_n",
+                "ttft_proxy_n",
+                "decode_tps_p10",
+                "decode_tps_p50",
+                "decode_tps_p90",
+                "decode_n",
+                "weighted_decode_n",
+                "prefill_n",
                 "draft_acceptance",
+                "acceptance_n",
+                "draft_tokens",
+                "draft_accepted",
+                "draft_requests",
                 "cache_hit_rate",
+                "cached_token_share",
+                "cache_share_n",
+                "cache_known",
+                "cache_hits",
+                "cache_restore_avg_ms",
+                "restore_n",
+                "latency_avg_ms",
+                "latency_n",
+                *_REQUEST_SERIES_AVG,
+                *(f"{field}_n" for field in _REQUEST_SERIES_AVG),
             )
         }
         for b, a in buckets.items():
@@ -372,17 +472,44 @@ def timeseries(
                 continue
             c = counts_block(a)
             rt = rates_block(a)
-            totals["requests"][b] += c["requests"]
-            totals["errors"][b] += c["errors"]
-            totals["prompt_tokens"][b] += c["prompt_tokens"]
-            totals["generated_tokens"][b] += c["generated_tokens"]
+            for key, counts in totals.items():
+                counts[b] += c[key]
+            for key, counts in coverage.items():
+                counts[b] += a[key]
             s["requests"][b] = c["requests"]
             s["decode_tps"][b] = rt["decode_tps_weighted"]
             s["prefill_tps"][b] = rt["prefill_tps_weighted"]
             s["ttft_avg_ms"][b] = rt["ttft_avg_ms"]
-            s["ttft_p50_ms"][b] = percentile(ttft_vals.get((name, b), []), 50)
+            ttft = sorted(ttft_vals.get((name, b), []))
+            decode = sorted(decode_vals.get((name, b), []))
+            for p in (50, 95):
+                s[f"ttft_p{p}_ms"][b] = _sorted_percentile(ttft, p)
+            for p in (10, 50, 90):
+                s[f"decode_tps_p{p}"][b] = _sorted_percentile(decode, p)
+            s["decode_n"][b] = len(decode)
             s["draft_acceptance"][b] = rt["draft_acceptance"]
             s["cache_hit_rate"][b] = rt["cache_hit_rate"]
+            s["cached_token_share"][b] = rt["cached_token_share"]
+            s["cache_restore_avg_ms"][b] = rt["cache_restore_avg_ms"]
+            s["latency_avg_ms"][b] = c["latency_avg_ms"]
+            for key in (
+                "ttft_n",
+                "ttft_proxy_n",
+                "prefill_n",
+                "acceptance_n",
+                "draft_tokens",
+                "draft_accepted",
+                "draft_requests",
+                "cache_known",
+                "cache_share_n",
+                "cache_hits",
+                "restore_n",
+                "latency_n",
+                "weighted_decode_n",
+                *_REQUEST_SERIES_AVG,
+                *(f"{field}_n" for field in _REQUEST_SERIES_AVG),
+            ):
+                s[key][b] = a.get(key)
         series[name or "(unknown)"] = s
     return {
         "range": range_,
@@ -390,15 +517,61 @@ def timeseries(
         "source": source,
         "bucket_ms": size,
         "start_ms": t0,
+        "window_start_ms": start,
+        "window_end_ms": last + 1,
+        "retained_from_ms": (first_raw if first_raw is not None else last_rollup + 1)
+        if archived
+        else None,
         "end_ms": end,
         "t": xs,
         **totals,
+        "error_rate": [
+            _ratio(errors, requests)
+            for errors, requests in zip(totals["errors"], totals["requests"], strict=True)
+        ],
+        **coverage,
         "per_model": series,
     }
 
 
 def _day_ms(day: str) -> int:
     return int(datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=UTC).timestamp() * 1000)
+
+
+def diagnostic_requests(
+    conn: sqlite3.Connection, start: int, end: int, model: str | None, limit: int
+) -> dict[str, Any]:
+    """Return metadata from an evenly spaced sample of retained requests."""
+    where, params = _where(start, end - 1, model)
+    rows = conn.execute(
+        f"""
+        WITH ordered AS (
+            SELECT id, completed_at_ms, model, projection, http_status, error_code,
+                   prompt_tokens, completion_tokens, draft_tokens, draft_tokens_accepted,
+                   cache_hit, context_length, context_used_pct, cache_restore_bytes,
+                   cache_restore_ms, cached_tokens, ttft_ms, ttft_source, total_request_ms,
+                   completion_tokens_per_second, prompt_tokens_per_second,
+                   queue_ms, mean_inter_token_ms, max_inter_token_ms, proxy_ttfb_ms,
+                   cache_common_prefix_tokens, queue_depth_at_submit, client_queue_depth_at_submit,
+                   resident_requests_at_admission, requested_logical_concurrency,
+                   physical_execution_width, prefill_chunks,
+                   ROW_NUMBER() OVER (ORDER BY completed_at_ms, id) AS row_number,
+                   COUNT(*) OVER () AS total
+            FROM request_stats{where}
+        )
+        SELECT * FROM ordered
+        WHERE total <= ? OR row_number = 1
+            OR (row_number - 1) * (? - 1) / (total - 1)
+                > (row_number - 2) * (? - 1) / (total - 1)
+        ORDER BY completed_at_ms, id
+        """,
+        [*params, limit, limit, limit],
+    ).fetchall()
+    items = [dict(row) for row in rows]
+    total = items[0]["total"] if items else 0
+    for item in items:
+        del item["total"], item["row_number"]
+    return {"total": total, "items": items}
 
 
 # -- activity feed ----------------------------------------------------------- #
@@ -417,6 +590,33 @@ _FILTERS = {
     "streaming": " AND is_streaming = 1",
     "projection": " AND projection = 1",
     "cancelled": " AND finish_reason = 'client_cancelled'",
+}
+ACTIVITY_CONTRIBUTORS = {
+    "requests": "1=1",
+    "errors": _COUNTED_ERROR,
+    "error_rate": _COUNTED_ERROR,
+    "cancelled": "finish_reason = 'client_cancelled'",
+    "streaming": "is_streaming = 1",
+    "vision": "is_vision = 1",
+    "decode_tps": "completion_tokens > 0 AND decode_ms > 0",
+    "decode_tps_p50": "completion_tokens_per_second IS NOT NULL",
+    "prefill_tps": "prefill_tokens > 0 AND prefill_ms > 0",
+    **dict.fromkeys(("ttft_p50_ms", "ttft_p95_ms", "ttft_avg_ms"), "ttft_ms IS NOT NULL"),
+    "latency_avg_ms": "total_request_ms IS NOT NULL",
+    "draft_acceptance": "draft_tokens > 0 AND draft_tokens_accepted IS NOT NULL",
+    **dict.fromkeys(
+        ("draft_tokens", "draft_accepted"),
+        "draft_tokens IS NOT NULL AND draft_tokens_accepted IS NOT NULL",
+    ),
+    "cache_hit_rate": "cache_hit IS NOT NULL",
+    "cached_token_share": "prompt_tokens > 0 AND cached_tokens IS NOT NULL",
+    "cache_hits": "cache_hit = 1",
+    "cache_restore_avg_ms": "cache_hit = 1 AND cache_restore_ms IS NOT NULL",
+    "generated_tokens": "completion_tokens IS NOT NULL",
+    **{
+        key: f"{key} IS NOT NULL"
+        for key in (*_REQUEST_SERIES_AVG, "prompt_tokens", "cached_tokens", "reasoning_tokens")
+    },
 }
 
 
@@ -440,6 +640,11 @@ def activity(
     model: str | None = None,
     filter_: str = "all",
     content_cutoff_ms: int | None = None,
+    window: tuple[int, int] | None = None,
+    contributor: str | None = None,
+    series_model: str | None = None,
+    request_id: int | None = None,
+    ttft_over_ms: float | None = None,
 ) -> dict[str, Any]:
     """Merged request + event feed ordered by (ts, type, id) descending.
 
@@ -466,6 +671,22 @@ def activity(
     if model is not None:
         rq_where += " AND model = ?"
         rq_params.append(model)
+    if window:
+        rq_where += " AND completed_at_ms >= ? AND completed_at_ms < ?"
+        rq_params.extend(window)
+    if contributor is not None:
+        rq_where += f" AND ({ACTIVITY_CONTRIBUTORS[contributor]})"
+    if series_model == "":
+        rq_where += " AND model IS NULL"
+    elif series_model is not None:
+        rq_where += " AND model = ?"
+        rq_params.append(series_model)
+    if request_id is not None:
+        rq_where += " AND id = ?"
+        rq_params.append(request_id)
+    if ttft_over_ms is not None:
+        rq_where += " AND ttft_ms > ?"
+        rq_params.append(ttft_over_ms)
     if cur is not None:
         rq_where += f" AND (completed_at_ms, 'request', id) {cmp_} (?, ?, ?)"
         rq_params += list(cur)
@@ -478,11 +699,18 @@ def activity(
         key = (d["completed_at_ms"], "request", d["id"])
         items.append((key, {"type": "request", "cursor": _cursor(*key), **d}))
 
-    ev_where = " WHERE 1=1"
+    ev_where = (
+        " WHERE 0=1"
+        if any(v is not None for v in (contributor, series_model, request_id, ttft_over_ms))
+        else " WHERE 1=1"
+    )
     ev_params: list[Any] = []
     if model is not None:
         ev_where += " AND (model IS NULL OR model = ?)"
         ev_params.append(model)
+    if window:
+        ev_where += " AND ts >= ? AND ts < ?"
+        ev_params.extend(window)
     if cur is not None:
         ev_where += f" AND (ts, 'event', id) {cmp_} (?, ?, ?)"
         ev_params += list(cur)
