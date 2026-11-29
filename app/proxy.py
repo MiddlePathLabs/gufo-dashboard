@@ -6,6 +6,7 @@ import contextlib
 import itertools
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from starlette.requests import Request
 from starlette.types import Receive, Scope, Send
 
 from . import extract
+from .backends import Backends, ModelRoutingError
 from .content import ContentCapture
 from .db import StatsWriter, now_ms
 from .sse import SSEParser, parse_remainder
@@ -74,6 +76,9 @@ class InFlight:
     started_at_ms: int
     phase: str = "waiting"
     prompt_progress: dict[str, int] | None = None
+    id: int = 0
+    question: str | None = None
+    question_truncated: bool = False
 
 
 class InFlightTracker:
@@ -83,6 +88,7 @@ class InFlightTracker:
 
     def add(self, item: InFlight) -> int:
         key = next(self._ids)
+        item.id = key
         self._items[key] = item
         return key
 
@@ -97,6 +103,11 @@ class InFlightTracker:
 
     def remove(self, key: int) -> None:
         self._items.pop(key, None)
+
+    def clear_content(self) -> None:
+        for item in self._items.values():
+            item.question = None
+            item.question_truncated = False
 
     def __len__(self) -> int:
         return len(self._items)
@@ -196,8 +207,11 @@ class Proxy:
         capture_content: bool = False,
         content_max_bytes: int = 64 * 1024,
         projection_model_suffix: str = "",
+        force_plain_projection_off: bool = False,
+        backends: Backends | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
+        self.backends = backends if backends is not None and backends.multi else None
         self.client = client
         self.writer = writer
         self.inflight = inflight
@@ -206,6 +220,7 @@ class Proxy:
         self.capture_content = capture_content
         self.content_max_bytes = content_max_bytes
         self.model_suffix = projection_model_suffix
+        self.force_plain_projection_off = force_plain_projection_off
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         request = Request(scope, receive)
@@ -222,6 +237,9 @@ class Proxy:
             and (path == "/v1/models" or path.startswith("/v1/models/"))
         ):
             await self._aliased_models(request, scope, send)
+            return
+        if self.backends is not None and request.method == "GET" and path == "/v1/models":
+            await self._merged_models(scope, send, "")
             return
         if projection_port and kind is not None and kind not in extract.PROJECTABLE:
             # Gufo ignores the field here: refuse rather than run unsteered.
@@ -244,6 +262,9 @@ class Proxy:
                     kind,
                     body,
                     default_projection=projection_port,
+                    # Keep the plain port unsteered even under a Gufo started
+                    # with --projection-default-on: pin the field to false.
+                    force_projection_off=self.force_plain_projection_off and not projection_port,
                     model_suffix=self.model_suffix if projection_port else "",
                 )
             except Exception as exc:
@@ -275,14 +296,52 @@ class Proxy:
             extra_drop=("host", "content-length", "accept-encoding"),
         )
         req_headers.append(("accept-encoding", "identity"))
-        url = httpx.URL(self.base_url + path, query=request.url.query.encode("latin-1"))
+        try:
+            base = self._base_for(path, info, projection_port, forward_body)
+        except ModelRoutingError as exc:
+            if info is not None:
+                self._record(
+                    {"error_code": exc.code},
+                    path=path,
+                    info=info,
+                    status=exc.status,
+                    request_id=None,
+                    started=started,
+                    t0=t0,
+                    ttfb=None,
+                    first_token=None,
+                    cancelled=False,
+                    content=capture.record(complete=False, failed=True) if capture else None,
+                    generation=generation,
+                )
+            scope.setdefault("state", {})["gufo_log"] = {"status": exc.status, "route": path}
+            await _send_simple(
+                send,
+                *json_error(
+                    exc.status,
+                    str(exc),
+                    exc.code,
+                    "invalid_request_error" if exc.status == 404 else "upstream_error",
+                ),
+            )
+            return
+        url = httpx.URL(base + path, query=request.url.query.encode("latin-1"))
         upstream_req = self.client.build_request(
             request.method, url, headers=req_headers, content=forward_body
         )
 
         flight_key = None
         if info is not None:
-            flight_key = self.inflight.add(InFlight(path, info.model, info.is_streaming, started))
+            flight_key = self.inflight.add(
+                InFlight(
+                    path,
+                    info.model,
+                    info.is_streaming,
+                    started,
+                    question=capture.question.text() if capture else None,
+                    question_truncated=capture.question.truncated if capture else False,
+                )
+            )
 
         try:
             resp = await self.client.send(upstream_req, stream=True)
@@ -337,15 +396,37 @@ class Proxy:
         naming the alias are forwarded under the served id (analyze_request).
         """
         path = request.url.path
+        base = self.base_url
         if path.startswith("/v1/models/"):
             served = extract.strip_model_suffix(path[len("/v1/models/") :], self.model_suffix)
             path = "/v1/models/" + served
+            if self.backends is not None:
+                try:
+                    base = self.backends.route(served)
+                except ModelRoutingError as exc:
+                    scope.setdefault("state", {})["gufo_log"] = {
+                        "status": exc.status,
+                        "route": path,
+                    }
+                    await _send_simple(
+                        send,
+                        *json_error(
+                            exc.status,
+                            str(exc),
+                            exc.code,
+                            "invalid_request_error" if exc.status == 404 else "upstream_error",
+                        ),
+                    )
+                    return
+        elif self.backends is not None:
+            await self._merged_models(scope, send, self.model_suffix)
+            return
         req_headers = filter_headers(
             [(k.decode("latin-1"), v.decode("latin-1")) for k, v in request.headers.raw],
             extra_drop=("host", "content-length", "accept-encoding"),
         )
         req_headers.append(("accept-encoding", "identity"))
-        url = httpx.URL(self.base_url + path, query=request.url.query.encode("latin-1"))
+        url = httpx.URL(base + path, query=request.url.query.encode("latin-1"))
         try:
             resp = await self.client.get(url, headers=req_headers)
         except httpx.HTTPError:
@@ -371,6 +452,57 @@ class Proxy:
         headers.append((b"content-length", str(len(content)).encode()))
         scope.setdefault("state", {})["gufo_log"] = {"status": resp.status_code, "route": path}
         await _send_simple(send, resp.status_code, headers, content)
+
+    def _base_for(
+        self, path: str, info: extract.RequestInfo | None, projection_port: bool, body: bytes = b""
+    ) -> str:
+        """The backend serving the request's model (the only one, usually)."""
+        if self.backends is None:
+            return self.base_url
+        model = info.model if info is not None else None
+        # Recorded requests have already been parsed; projection-port Chat
+        # Completions aliases are normalized there. Inspect unrecorded objects here;
+        # binary uploads and recorded parse failures stay on the primary.
+        if (
+            model is None
+            and body
+            and len(body) <= self.max_inspect
+            and re.match(rb"[ \t\r\n]*\{", body)
+        ):
+            with contextlib.suppress(ValueError, RecursionError):
+                obj = extract.loads_strict(body)
+                if isinstance(obj, dict) and isinstance(obj.get("model"), str):
+                    model = obj["model"]
+        if model is None and path.startswith("/v1/models/"):
+            model = path[len("/v1/models/") :]
+            if projection_port:
+                model = extract.strip_model_suffix(model, self.model_suffix)
+        return self.backends.route(model)
+
+    async def _merged_models(self, scope: Scope, send: Send, suffix: str) -> None:
+        """/v1/models over every online backend (ids suffixed on the projection port)."""
+        assert self.backends is not None
+        listing = self.backends.merged_models()
+        if suffix:
+            for item in listing["data"]:
+                item["id"] += suffix
+        status = 200 if listing["data"] or self.backends.online else 502
+        if status == 502:
+            await _send_simple(
+                send, *json_error(502, "Gufo upstream unreachable", "upstream_unreachable")
+            )
+        else:
+            content = json.dumps(listing, ensure_ascii=False, separators=(",", ":")).encode()
+            await _send_simple(
+                send,
+                200,
+                [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(content)).encode()),
+                ],
+                content,
+            )
+        scope.setdefault("state", {})["gufo_log"] = {"status": status, "route": "/v1/models"}
 
     def _extraction_error(self, exc: BaseException) -> None:
         self.writer.counters.stats_extraction_errors += 1

@@ -2,11 +2,43 @@
 
 ## Unreleased
 
+- Redesign active request rows: one fixed-height line each with age, a phase pill,
+  a prompt preview that skips markdown headings and JSON-format boilerplate, and a
+  prefill progress bar. Long-running requests get an amber edge; the model shows once
+  when every request uses it; the flag threshold moves into the panel header.
+- Engine panel: name model-less servers by address ("Not used by the loaded config"
+  instead of "Backend 1 · Standby"), show each model's context and sessions under its
+  name, and fold each serving model's status into its readings block. Status
+  responses list each backend's `address`. The configuration summary shows the
+  config label.
+- The test panel picks among every serving model when several are loaded
+  ("Test a model"), keeps the pick across refreshes, and names the model in the result.
+- Show bounded, opt-in active prompt previews in Activity and Live operations;
+  bulk content/statistics clears also remove in-flight text. Status responses
+  use `Cache-Control: no-store`.
+- Reject unknown or unavailable inspectable model IDs instead of silently routing
+  them to another backend, including projection aliases.
+- Surface partial backend outages and long-running requests, compact configuration
+  controls, and preserve independently configured model contexts and sessions.
+- Allow session-only changes at an unlisted running context, hide controls when
+  that context is unknown, and prevent stale controller/status notices.
+
+- Route optional additional Gufo backends by JSON model ID, including unrecorded
+  endpoints; retain single-backend defaults and normalize projection aliases once.
+- Collect metrics from every configured backend and show each ready engine in
+  Live operations. Multi-model request analysis defaults to all models.
+- Advertise config-specific context/session capabilities and invalidate memory-fit
+  history when configurations, runtime identity, or successful-load memory figures change.
+  Failed config discovery preserves history; session-disabled configs keep the
+  driver's configured session argument.
+- Limit chart responses to 10,000 buckets and reject larger allocations with `422`.
 - Add an optional projection port: with `PROJECTION_PORT` set (for example
   `8082`), a second listener adds `"projection": true` to Chat Completions
   requests that leave it out, so clients get Gufo's runtime residual
-  projection without changing their bodies; the main port is unchanged and
-  both share one Gufo server. Endpoints where Gufo ignores the field are
+  projection without changing their bodies; the main port then pins
+  `"projection": false` on such requests instead, so a Gufo started with
+  `--projection-default-on` cannot steer them, and
+  both share the configured Gufo backends. Endpoints where Gufo ignores the field are
   refused on that port rather than run unsteered. Requests record their
   projection state (schema version 3 adds the column in place), with a `PROJ`
   badge, a request-detail row and a Projection activity filter.

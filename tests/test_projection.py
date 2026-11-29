@@ -1,4 +1,9 @@
-"""The PROJECTION_PORT listener: chat completions default to "projection": true."""
+"""The PROJECTION_PORT listener: chat completions default to "projection": true.
+
+While it is configured, the main port pins "projection": false onto chat
+completions that lack the field, so a Gufo started with
+--projection-default-on cannot steer them.
+"""
 
 from __future__ import annotations
 
@@ -71,15 +76,40 @@ def test_projection_port_replaces_null(pdash: Dash, fake: FakeGufo) -> None:
     assert _forwarded(fake)["projection"] is True
 
 
-def test_main_port_unchanged(pdash: Dash, fake: FakeGufo) -> None:
+def test_main_port_pins_projection_off(pdash: Dash, fake: FakeGufo) -> None:
     raw = json.dumps(CHAT).encode()
     with pdash.client() as client:
         r = client.post(
             "/v1/chat/completions", content=raw, headers={"content-type": "application/json"}
         )
     assert r.status_code == 200
+    sent = _forwarded(fake)
+    assert fake.requests[-1].body != raw
+    assert sent["projection"] is False and sent["model"] == MODEL
+    assert pdash.wait_rows(1)[0]["projection"] == 0
+
+
+def test_main_port_without_split_forwards_unchanged(dash: Dash, fake: FakeGufo) -> None:
+    """No PROJECTION_PORT: the main port keeps forwarding bodies untouched."""
+    raw = json.dumps(CHAT).encode()
+    with dash.client() as client:
+        r = client.post(
+            "/v1/chat/completions", content=raw, headers={"content-type": "application/json"}
+        )
+    assert r.status_code == 200
     assert fake.requests[-1].body == raw
-    assert pdash.wait_rows(1)[0]["projection"] is None
+    assert dash.wait_rows(1)[0]["projection"] is None
+
+
+@pytest.mark.parametrize("body", [b"not json", b"[1, 2]"])
+def test_main_port_forwards_unrewritable_body(pdash: Dash, fake: FakeGufo, body: bytes) -> None:
+    """Unlike the projection port, the plain port relays upstream's verdict."""
+    with pdash.client() as client:
+        r = client.post(
+            "/v1/chat/completions", content=body, headers={"content-type": "application/json"}
+        )
+    assert r.status_code == 400  # FakeGufo's own bad-json error, proxied
+    assert fake.requests[-1].body == body
 
 
 @pytest.mark.parametrize(("value", "stored"), [(False, 0), (True, 1)])
@@ -193,6 +223,20 @@ def test_analyze_request_projection_default() -> None:
     info = extract.analyze_request("chat", body, default_projection=True)
     assert info.projection is True and json.loads(info.body)["projection"] is True
     other = extract.analyze_request("responses", body, default_projection=True)
+    assert other.projection is None and other.body == body
+
+
+def test_analyze_request_force_projection_off() -> None:
+    body = json.dumps(CHAT).encode()
+    info = extract.analyze_request("chat", body, force_projection_off=True)
+    assert info.projection is False and json.loads(info.body)["projection"] is False
+    # An explicit field always wins over the plain port's pin.
+    explicit = extract.analyze_request(
+        "chat", json.dumps({**CHAT, "projection": True}).encode(), force_projection_off=True
+    )
+    assert explicit.projection is True and json.loads(explicit.body)["projection"] is True
+    # Endpoints whose Gufo parser never reads the field stay untouched.
+    other = extract.analyze_request("responses", body, force_projection_off=True)
     assert other.projection is None and other.body == body
 
 

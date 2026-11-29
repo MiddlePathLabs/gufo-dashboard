@@ -24,6 +24,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.websockets import WebSocket
 
 from .api import router
+from .backends import Backends
 from .config import Settings
 from .db import StatsWriter, connect, init_db
 from .host_telemetry import HostTelemetry
@@ -138,7 +139,7 @@ class Dispatcher:
         async def send_wrapper(message: Message) -> None:
             if message["type"] == "http.response.start":
                 status["code"] = message["status"]
-                if path in ("/static/app.js", "/static/app.css"):
+                if path in ("/static/app.js", "/static/app.css", "/static/observability.js"):
                     message["headers"] = [
                         (key, value)
                         for key, value in message.get("headers", [])
@@ -216,6 +217,9 @@ def create_app(settings: Settings | None = None) -> ASGIApp:
             settings.content_retention_days,
         )
         inflight = InFlightTracker()
+        backends = Backends(settings.gufo_backends, client, api_key=settings.gufo_api_key)
+        if backends.multi:
+            await backends.refresh()
         poller = Poller(
             settings.gufo_base_url,
             client,
@@ -223,6 +227,8 @@ def create_app(settings: Settings | None = None) -> ASGIApp:
             lambda: len(inflight),
             settings.poll_interval_seconds,
             settings.gufo_api_key,
+            base_url_fn=backends.primary if backends.multi else None,
+            backend_urls=settings.gufo_backends,
         )
         conn = connect(settings.database_path)
         try:
@@ -235,11 +241,15 @@ def create_app(settings: Settings | None = None) -> ASGIApp:
             client,
             writer,
             inflight,
-            lambda: poller.context_lengths,
+            (lambda: {**backends.context_lengths(), **poller.context_lengths})
+            if backends.multi
+            else (lambda: poller.context_lengths),
             settings.max_inspect_body_bytes,
             capture_content=settings.capture_content,
             content_max_bytes=settings.content_max_bytes,
             projection_model_suffix=settings.projection_model_suffix,
+            force_plain_projection_off=settings.projection_port is not None,
+            backends=backends,
         )
         app.state.ctx = AppContext(
             settings,
@@ -248,12 +258,17 @@ def create_app(settings: Settings | None = None) -> ASGIApp:
             inflight,
             poller,
             proxy,
-            WebSocketProxy(settings.gufo_base_url, settings.upstream_connect_timeout),
+            WebSocketProxy(
+                settings.gufo_base_url,
+                settings.upstream_connect_timeout,
+                base_url_fn=backends.primary if backends.multi else None,
+            ),
             HostTelemetry(),
         )
         writer.start()
         if settings.enable_poller:
             poller.start()
+            backends.start()
 
         async def prune_loop() -> None:
             while True:
@@ -271,6 +286,7 @@ def create_app(settings: Settings | None = None) -> ASGIApp:
             with contextlib.suppress(asyncio.CancelledError):
                 await pruner
             await poller.stop()
+            await backends.stop()
             await writer.stop(settings.shutdown_drain_timeout)
             await client.aclose()
 
@@ -328,7 +344,10 @@ def main() -> None:
             uvicorn.Config(config.app, port=settings.projection_port, **options).bind_socket()
         )
         log.info(
-            "projection port %d: chat completions default to projection", settings.projection_port
+            "projection port %d: chat completions default to projection; port %d forwards them "
+            'with "projection": false',
+            settings.projection_port,
+            settings.dashboard_port,
         )
     uvicorn.Server(config).run(sockets=sockets)
 
