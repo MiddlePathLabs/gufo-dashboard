@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 import httpx
 from fastapi import APIRouter, Body, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from . import stats
 from .cache_pressure import read_cache_pressure
@@ -25,6 +25,7 @@ router = APIRouter(prefix="/api")
 ClearBody = Annotated[Any, Body()]
 RangeQ = Query("24h", pattern="^(1h|24h|7d|30d|all)$")
 ModelQ = Query(None, max_length=128)
+WindowTimestamp = Annotated[int | None, Query(ge=0, le=253_402_300_799_999)]
 
 
 def _ctx(request: Request) -> AppContext:
@@ -45,6 +46,14 @@ def _model(model: str | None) -> str | None:
     return model or None
 
 
+def _window(start_ms: int | None, end_ms: int | None) -> tuple[int, int] | None:
+    if start_ms is None and end_ms is None:
+        return None
+    if start_ms is None or end_ms is None or end_ms <= start_ms:
+        raise HTTPException(422, "provide start_ms and end_ms with start_ms < end_ms")
+    return start_ms, end_ms
+
+
 @router.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -59,6 +68,7 @@ def host_status(request: Request) -> dict[str, Any]:
 # it advertises its list in /state and rejects anything else with 422.
 CONTEXT_MIN = 512
 CONTEXT_MAX = 16_777_216
+SESSIONS_MAX = 64
 # Controller statuses that describe the request; anything else is a gateway fault.
 _CONTROLLER_PASSTHROUGH = frozenset({409, 422})
 
@@ -96,10 +106,16 @@ async def switch_context_profile(request: Request, payload: ClearBody) -> dict[s
     value = payload.get("context_tokens") if isinstance(payload, dict) else None
     if type(value) is not int or not CONTEXT_MIN <= value <= CONTEXT_MAX:
         raise HTTPException(422, "context_tokens must be one of the controller's profiles")
+    body: dict[str, int] = {"context_tokens": value}
+    sessions = payload.get("sessions") if isinstance(payload, dict) else None
+    if sessions is not None:
+        if type(sessions) is not int or not 1 <= sessions <= SESSIONS_MAX:
+            raise HTTPException(422, "sessions must be one of the controller's session counts")
+        body["sessions"] = sessions
     try:
         response = await ctx.client.post(
             ctx.settings.gufo_control_url + "/switch",
-            json={"context_tokens": value},
+            json=body,
             timeout=10.0,
         )
     except httpx.HTTPError:
@@ -115,8 +131,35 @@ async def switch_context_profile(request: Request, payload: ClearBody) -> dict[s
     return result if isinstance(result, dict) else {"context_tokens": value}
 
 
+@router.post("/model-config")
+async def load_model_config(request: Request, payload: ClearBody) -> dict[str, Any]:
+    """Load another model config (which Gufo servers are resident)."""
+    ctx = _ctx(request)
+    if not ctx.settings.gufo_control_url:
+        raise HTTPException(404, "context control is not configured")
+    name = payload.get("config") if isinstance(payload, dict) else None
+    if not isinstance(name, str) or not 0 < len(name) <= 64:
+        raise HTTPException(422, "config must be one of the controller's configs")
+    try:
+        response = await ctx.client.post(
+            ctx.settings.gufo_control_url + "/load", json={"config": name}, timeout=10.0
+        )
+    except httpx.HTTPError:
+        raise HTTPException(503, "context controller is unavailable") from None
+    if not response.is_success:
+        detail = _controller_detail(response, "config load failed")
+        code = response.status_code if response.status_code in _CONTROLLER_PASSTHROUGH else 502
+        raise HTTPException(code, detail)
+    try:
+        result = response.json()
+    except ValueError:
+        result = None
+    return result if isinstance(result, dict) else {"config": name}
+
+
 @router.get("/status")
-def status(request: Request) -> dict[str, Any]:
+def status(request: Request, response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
     ctx = _ctx(request)
     poller = ctx.poller
     inflight = ctx.inflight.snapshot()
@@ -153,6 +196,9 @@ def status(request: Request) -> dict[str, Any]:
             "per_model": per_model,
             "items": [
                 {
+                    "id": f.id,
+                    "question": f.question,
+                    "question_truncated": f.question_truncated,
                     "endpoint": f.endpoint,
                     "model": f.model,
                     "is_streaming": f.is_streaming,
@@ -202,7 +248,22 @@ def models(request: Request) -> dict[str, Any]:
     current = _ctx(request).poller.model
     if current and current not in seen:
         seen.append(current)
-    return {"models": sorted(seen), "current": current}
+    backends = _ctx(request).proxy.backends
+    serving = (
+        [m["id"] for m in backends.merged_models()["data"]]
+        if backends is not None
+        else ([current] if current else [])
+    )
+    known = sorted(set(seen) | set(serving))
+    poller = _ctx(request).poller
+    if _ctx(request).settings.enable_poller and poller.last_poll_ms is not None:
+        ready = (
+            set(poller.status()["per_model"])
+            if poller.backend_pollers
+            else ({current} if poller.online else set())
+        )
+        serving = [model for model in serving if model in ready]
+    return {"models": known, "current": current, "serving": serving}
 
 
 @router.get("/summary")
@@ -217,11 +278,31 @@ def timeseries(
     range: str = RangeQ,
     bucket: str = Query("auto", pattern=r"^(auto|[0-9]{4,12})$"),
     model: str | None = ModelQ,
+    start_ms: WindowTimestamp = None,
+    end_ms: WindowTimestamp = None,
 ) -> dict[str, Any]:
     if bucket != "auto" and int(bucket) < 1000:
         raise HTTPException(422, "bucket must be at least 1000 milliseconds")
     with _read(request) as conn:
-        return stats.timeseries(conn, range, _model(model), now_ms(), bucket)
+        try:
+            return stats.timeseries(
+                conn, range, _model(model), now_ms(), bucket, window=_window(start_ms, end_ms)
+            )
+        except stats.TooManyBuckets as exc:
+            raise HTTPException(422, str(exc)) from None
+
+
+@router.get("/diagnostic-requests")
+def diagnostic_requests(
+    request: Request,
+    start_ms: int = Query(ge=0, le=253_402_300_799_999),
+    end_ms: int = Query(ge=0, le=253_402_300_799_999),
+    model: str | None = ModelQ,
+    limit: int = Query(1500, ge=2, le=2000),
+) -> dict[str, Any]:
+    _window(start_ms, end_ms)
+    with _read(request) as conn:
+        return stats.diagnostic_requests(conn, start_ms, end_ms, _model(model), limit)
 
 
 @router.get("/activity")
@@ -231,12 +312,20 @@ def activity(
     before: str | None = Query(None, pattern=r"^\d+:(request|event):\d+$"),
     after: str | None = Query(None, pattern=r"^\d+:(request|event):\d+$"),
     model: str | None = ModelQ,
+    start_ms: WindowTimestamp = None,
+    end_ms: WindowTimestamp = None,
+    contributor: str | None = Query(None, max_length=64),
+    series_model: str | None = Query(None, max_length=128),
+    request_id: int | None = Query(None, ge=1, le=2**63 - 1),
+    ttft_over_ms: float | None = Query(None, ge=0, allow_inf_nan=False),
     filter: str = Query(
         "all", pattern="^(all|errors|vision|streaming|projection|cancelled|content|partial)$"
     ),
 ) -> dict[str, Any]:
     if before and after:
         raise HTTPException(400, "use either before or after")
+    if contributor is not None and contributor not in stats.ACTIVITY_CONTRIBUTORS:
+        raise HTTPException(422, "unknown chart contributor metric")
     with _read(request) as conn:
         return stats.activity(
             conn,
@@ -246,6 +335,11 @@ def activity(
             model=_model(model),
             filter_=filter,
             content_cutoff_ms=now_ms() - _ctx(request).settings.content_retention_days * 86_400_000,
+            window=_window(start_ms, end_ms),
+            contributor=contributor,
+            series_model=series_model,
+            request_id=request_id,
+            ttft_over_ms=ttft_over_ms,
         )
 
 
@@ -292,6 +386,7 @@ async def delete_request_content(request: Request, ident: int) -> JSONResponse:
 async def clear_content(request: Request, payload: ClearBody) -> JSONResponse:
     if not isinstance(payload, dict) or payload.get("confirm") != "clear":
         raise HTTPException(400, 'body must be {"confirm": "clear"}')
+    _ctx(request).inflight.clear_content()
     await _ctx(request).writer.delete_content()
     return JSONResponse({"status": "cleared"}, headers={"Cache-Control": "no-store"})
 
@@ -327,6 +422,7 @@ async def clear(request: Request, payload: ClearBody) -> dict[str, str]:
     if not isinstance(payload, dict) or payload.get("confirm") != "clear":
         raise HTTPException(400, 'body must be {"confirm": "clear"}')
     ctx = _ctx(request)
+    ctx.inflight.clear_content()
     await ctx.writer.clear()
     ctx.poller.reset_baseline()
     return {"status": "cleared"}
