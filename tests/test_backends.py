@@ -265,7 +265,10 @@ def test_uninspectable_bodies_pass_through_without_a_dashboard_500(
     )
     try:
         with dash.client() as c:
-            deep = b'{"nest":' + b"[" * 20000 + b"0" + b"]" * 20000 + b"}"
+            # Deep enough that json.loads raises RecursionError on every supported
+            # Python: 3.14 parses 20,000 levels, which would make the body inspectable.
+            depth = 200_000
+            deep = b'{"nest":' + b"[" * depth + b"0" + b"]" * depth + b"}"
             for endpoint in ("/v1/embeddings", "/v1/chat/completions"):
                 assert (
                     c.post(
