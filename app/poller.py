@@ -14,6 +14,7 @@ import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -293,6 +294,7 @@ class Poller:
             "backends": [
                 {
                     "id": str(i),
+                    "address": urlsplit(backend.base_url).netloc or backend.base_url,
                     "model": backend.model,
                     "online": backend.online,
                     "last_poll_ms": backend.last_poll_ms,

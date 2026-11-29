@@ -72,11 +72,15 @@
     <div class="section-heading"><h2>Current state</h2><span class="muted">Refreshes every 3 seconds</span></div>
     <div class="live-grid">
       <section class="panel live-panel live-requests" aria-labelledby="active-heading">
-        <div class="panel-head"><h2 id="active-heading">Active proxy requests</h2><button type="button" class="help-btn" data-help="active" aria-label="About active requests">?</button></div>
+        <div class="panel-head"><h2 id="active-heading">Active proxy requests</h2>
+          <div class="panel-tools">
+            <label class="request-threshold" for="long-request-minutes" title="Elapsed time includes waiting and generation. A long-running flag does not diagnose a stalled model.">Flag after
+              <select id="long-request-minutes"><option value="1">1 min</option><option value="5" selected>5 min</option><option value="10">10 min</option><option value="30">30 min</option></select>
+            </label>
+            <button type="button" class="help-btn" data-help="active" aria-label="About active requests">?</button>
+          </div>
+        </div>
         <div class="request-overview" id="request-overview"></div>
-        <label class="request-threshold" for="long-request-minutes" title="Elapsed time includes waiting and generation. A long-running label does not diagnose a stalled model.">Flag after
-          <select id="long-request-minutes"><option value="1">1 min</option><option value="5" selected>5 min</option><option value="10">10 min</option><option value="30">30 min</option></select>
-        </label>
         <div id="live-active" class="live-active" role="status">Waiting for status…</div>
       </section>
       <section class="panel live-panel engine-panel" aria-labelledby="engine-heading">
@@ -131,6 +135,9 @@
         <form id="test-form">
           <label for="test-prompt">Prompt</label>
           <textarea id="test-prompt" rows="3" maxlength="4000" placeholder="Ask a short question…" required></textarea>
+          <label id="test-model-wrap" class="test-mode" for="test-model-select" hidden>Model
+            <select id="test-model-select"></select>
+          </label>
           <label id="test-mode-wrap" class="test-mode" for="test-mode" hidden>Projection
             <select id="test-mode"><option value="plain">Off · plain</option><option value="projected">On · projected</option></select>
           </label>

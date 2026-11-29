@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Redesign active request rows: one fixed-height line each with age, a phase pill,
+  a prompt preview that skips markdown headings and JSON-format boilerplate, and a
+  prefill progress bar. Long-running requests get an amber edge; the model shows once
+  when every request uses it; the flag threshold moves into the panel header.
+- Engine panel: name model-less servers by address ("Not used by the loaded config"
+  instead of "Backend 1 · Standby"), show each model's context and sessions under its
+  name, and fold each serving model's status into its readings block. Status
+  responses list each backend's `address`. The configuration summary shows the
+  config label.
+- The test panel picks among every serving model when several are loaded
+  ("Test a model"), keeps the pick across refreshes, and names the model in the result.
 - Show bounded, opt-in active prompt previews in Activity and Live operations;
   bulk content/statistics clears also remove in-flight text. Status responses
   use `Cache-Control: no-store`.

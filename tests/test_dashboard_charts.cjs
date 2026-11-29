@@ -121,10 +121,11 @@ test("session_control false hides session controls and does not request a sessio
   info.model_sessions = {inkling: 8, qwen: 4};
   info.model_contexts = {inkling: 65536, qwen: 131072};
   render();
-  assert.match(get("config-summary").textContent, /inkling: 65536/);
-  assert.match(get("config-summary").textContent, /qwen: 131072/);
-  assert.match(get("config-summary").textContent, /inkling: 8/);
-  assert.match(get("config-summary").textContent, /qwen: 4/);
+  // Per-model sizes live on the backend rows; without a config label the summary stays empty.
+  assert.equal(get("config-summary").textContent, "");
+  info.config = "dual"; info.configs = [{name: "dual", label: "Inkling + Qwen"}];
+  render();
+  assert.equal(get("config-summary").textContent, "Inkling + Qwen");
   assert.equal(get("sessions-wrap").hidden, true);
   delete info.session_control;
   render();
@@ -133,7 +134,7 @@ test("session_control false hides session controls and does not request a sessio
   assert.equal(get("context-apply").disabled,false);
 });
 
-const activeSource = appScript.slice(appScript.indexOf('  function activeRequestHtml(item)'), appScript.indexOf('  // Request warning preferences'));
+const activeSource = appScript.slice(appScript.indexOf('  // One fixed-height row per request'), appScript.indexOf('  // Request warning preferences'));
 test('active prompts escape HTML, preserve line breaks and show truncation', () => {
   const render = runInNewContext(activeSource + '\nactiveRequestHtml', {
     esc: (s) => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'),
@@ -145,6 +146,53 @@ test('active prompts escape HTML, preserve line breaks and show truncation', () 
   assert.ok(row.includes('Prompt truncated'));
   assert.ok(row.includes('generating'));
   assert.ok(render({endpoint: '/completion'}).includes('Prompt text is unavailable'));
+});
+
+test('active rows show a one-line preview past boilerplate, phase and prefill progress', () => {
+  const render = runInNewContext(activeSource + '\nactiveRequestHtml', {
+    esc: String, ENDPOINT_SHORT: {'/v1/chat/completions': 'chat'}, fDur: () => '6m 0s',
+    fCompact: (v) => `${v / 1000}K`, state: {longRequestMinutes: 5},
+  });
+  const question = 'Return valid json only.\n\n## MISSION\n\nConsolidate durable knowledge\nabout this codebase.';
+  const row = render({model: 'inkling', endpoint: '/v1/chat/completions', phase: 'prefill', elapsed_ms: 360000, question,
+    prompt_progress: {cache: 10000, processed: 30000, total: 40000}});
+  assert.equal(row.match(/class="active-prompt-preview">([^<]*)</)[1], 'Consolidate durable knowledge about this codebase.');
+  assert.ok(row.includes(question), 'the expanded prompt keeps the original text');
+  assert.ok(row.includes('request-long'));
+  assert.ok(row.includes('phase-prefill'));
+  assert.ok(row.includes('10K cached · 30K of 40K processed'));
+  assert.ok(row.includes('width:25.0%') && row.includes('width:50.0%'));
+  assert.ok(row.includes('inkling'));
+  assert.ok(!render({model: 'inkling', elapsed_ms: 1000, question: 'hi'}, false).includes('inkling'));
+  assert.ok(render({phase: 'bogus', elapsed_ms: 1000}).includes('phase-waiting'));
+  // A prompt that is only boilerplate still previews something.
+  assert.equal(render({elapsed_ms: 1, question: '## Task'}).match(/class="active-prompt-preview">([^<]*)</)[1], '## Task');
+});
+
+test('backend rows name address-only servers and show each model context and sessions', () => {
+  const elements = new Map();
+  const get = (id) => { if (!elements.has(id)) elements.set(id, {}); return elements.get(id); };
+  const ctx = {
+    $: get, esc: String, isNum: Number.isFinite, contextLabel: (t) => `${t / 1024}K`, sessionsLabel: (n) => `${n} sessions`,
+    state: {contextInfo: {model_contexts: {qwen: 131072, inkling: 65536}, model_sessions: {qwen: 4, inkling: 8},
+      config: 'dual', configs: [{name: 'dual', models: ['qwen', 'inkling']}]}},
+  };
+  const render = runInNewContext(operationsSource + '\nrenderAvailability', ctx);
+  const status = {per_model: {qwen: {}}, backends: [
+    {id: '1', address: 'localhost:8080', model: null, online: false},
+    {id: '2', address: 'localhost:8086', model: 'qwen', online: true},
+    {id: '3', address: 'localhost:8087', model: 'inkling', online: true},
+  ]};
+  render(status);
+  const html = get('backend-status').innerHTML;
+  assert.ok(html.includes('localhost:8080') && html.includes('Not used by the loaded config') && html.includes('>Off<'));
+  assert.ok(!html.includes('Backend 1'));
+  assert.ok(html.includes('128K context · 4 sessions · localhost:8086'));
+  assert.ok(html.includes('64K context · 8 sessions'));
+  // With two engines serving, model rows move into their readings blocks.
+  status.per_model = {qwen: {}, inkling: {}};
+  render(status);
+  assert.ok(!get('backend-status').innerHTML.includes('128K context'));
 });
 
 test('dual-model context and session selections stay editable while both engines are active', () => {
@@ -344,4 +392,33 @@ test('context refresh neither fetches model listings nor repaints stale availabi
   await refresh();
   assert.equal(renders,1);
   assert.equal(state.contextInfo.available,false);
+});
+
+test('test panel offers every serving model and keeps the pick while it serves', () => {
+  const elements = new Map();
+  const get = (id) => {
+    if (!elements.has(id)) elements.set(id, {dataset: {}, replaceChildren(...opts) { this.options = opts; }});
+    return elements.get(id);
+  };
+  const source = appScript.slice(appScript.indexOf('  // Every ready model can be tested'), appScript.indexOf('  $("test-model-select").addEventListener'));
+  const state = {testModel: null, testPending: false};
+  const render = runInNewContext(source + '\nrenderTestModels', {$: get, state, Option: function (label, value) { this.label = label; this.value = value; }});
+  const both = {online: true, model: 'qwen', per_model: {qwen: {}, inkling: {}}};
+  render(both);
+  assert.equal(state.testModel, 'qwen');
+  assert.equal(get('test-model-wrap').hidden, false);
+  assert.deepEqual(get('test-model-select').options.map((o) => o.value), ['qwen', 'inkling']);
+  assert.equal(get('test-heading').textContent, 'Test a model');
+  state.testModel = 'inkling';
+  render(both);
+  assert.equal(state.testModel, 'inkling', 'a refresh keeps the pick');
+  render({online: true, model: 'qwen', per_model: {qwen: {}}});
+  assert.equal(state.testModel, 'qwen', 'falls back when the pick stops serving');
+  assert.equal(get('test-model-wrap').hidden, true);
+  assert.equal(get('test-model').textContent, 'qwen');
+  render({online: true, model: 'solo'});
+  assert.equal(state.testModel, 'solo');
+  assert.equal(get('test-send').disabled, false);
+  render({online: false, model: null});
+  assert.equal(get('test-send').disabled, true);
 });

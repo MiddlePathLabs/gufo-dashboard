@@ -31,6 +31,7 @@
     dataGeneration: 0,
     updatingSelection: false,
     testPending: false,
+    testModel: null,
     contextInfo: null,
     contextRequesting: false,
     contextError: "",
@@ -222,7 +223,7 @@
     const expected = Array.isArray(config?.models) ? config.models : [];
     const rows = backends.map((backend) => ({
       ...backend,
-      label: backend.model || `Backend ${backend.id}`,
+      label: backend.model || backend.address || `Server ${backend.id}`,
       standby: expected.length > 0 && !expected.includes(backend.model) && backend.online !== true,
     }));
     for (const model of expected) {
@@ -243,11 +244,33 @@
     $("status-text").textContent = health.status;
     $("status-text").className = health.status === "degraded" ? "warn" : health.status === "offline" ? "status-down" : "";
     $("status-text").title = health.total ? `${health.ready} of ${health.total} expected backends ready` : "";
-    $("backend-status").innerHTML = health.rows.map((row) => {
-      const label = row.online === true ? "Ready" : row.standby ? "Standby" : row.online == null ? "Checking" : "Unavailable";
-      const tone = row.online === true || row.standby || row.online == null ? "" : "backend-unavailable";
-      return `<div class="backend-row ${tone}"><span>${esc(row.label)}</span><strong>${label}</strong></div>`;
-    }).join("");
+    // With several engines serving, each model's row heads its own readings block instead.
+    const serving = new Set(Object.keys(s.per_model || {}));
+    $("backend-status").innerHTML = health.rows
+      .filter((row) => !(serving.size > 1 && serving.has(row.model)))
+      .map(backendRowHtml).join("");
+  }
+
+  // A backend row names the model (or, with none loaded, the server address) and states
+  // the context and sessions it runs with, so the configuration needs no separate summary.
+  function backendRowHtml(row) {
+    const [label, tone] = row.online === true ? ["Ready", "ready"] : row.standby ? ["Off", "off"]
+      : row.online == null ? ["Checking", "off"] : ["Unavailable", "bad"];
+    const detail = row.model
+      ? [modelCapacity(row.model), row.address].filter(Boolean).join(" · ")
+      : row.standby ? "Not used by the loaded config" : "No model loaded";
+    return `<div class="backend-row backend-${tone}"><div class="backend-name"><strong>${esc(row.label)}</strong>`
+      + `${detail ? `<span>${esc(detail)}</span>` : ""}</div><span class="backend-state">${label}</span></div>`;
+  }
+
+  function modelCapacity(model) {
+    const info = state.contextInfo || {};
+    const contexts = info.model_contexts || {};
+    const sessions = info.model_sessions || {};
+    const engine = state.status?.per_model?.[model] || (state.status?.model === model ? state.status : {});
+    const tokens = contexts[model] ?? (Object.keys(contexts).length ? null : info.context_tokens) ?? engine.context_length;
+    const count = sessions[model] ?? (Object.keys(sessions).length ? null : info.sessions);
+    return [isNum(tokens) ? `${contextLabel(tokens)} context` : "", isNum(count) ? sessionsLabel(count) : ""].filter(Boolean).join(" · ");
   }
 
   function renderStatus(s) {
@@ -266,23 +289,27 @@
     $("live-decode-rate").textContent = isNum(live.gauges?.last_request_decode_tps) ? `${fTps(live.gauges.last_request_decode_tps)} tok/s` : DASH;
     $("live-engine-summary").hidden = serving.length > 1;
     $("live-engines").hidden = serving.length <= 1;
+    const backendRows = backendHealth(s, state.contextInfo).rows;
     $("live-engines").innerHTML = serving.length > 1 ? serving.map((model) => {
       const engine = s.per_model[model];
       const rate = (value) => isNum(value) ? `${fTps(value)} tok/s` : DASH;
-      return `<section class="engine-readings"><h3 class="engine-model">${esc(model)}</h3><div class="live-readings">`
+      const row = backendRows.find((r) => r.model === model) || {model, label: model, online: true};
+      return `<section class="engine-readings">${backendRowHtml(row)}<div class="live-readings">`
         + `<div><span>Processing</span><strong>${fInt(engine.upstream_requests?.processing)}</strong></div>`
         + `<div><span>Queued</span><strong>${fInt(engine.upstream_requests?.deferred)}</strong></div>`
         + `<div><span>Prefill gauge</span><strong>${rate(engine.gauges?.last_request_prefill_tps)}</strong></div>`
         + `<div><span>Decode gauge</span><strong>${rate(engine.gauges?.last_request_decode_tps)}</strong></div></div></section>`;
     }).join("") : "";
-    $("test-model").textContent = s.model || "No model loaded";
-    $("test-send").disabled = state.testPending || !s.online || !s.model;
+    renderTestModels(s);
     renderContextControls();
 
     const inf = s.in_flight || { count: 0, items: [] };
     const total = flightSummary(inf.items, state.longRequestMinutes);
-    $("request-overview").innerHTML = `<span><strong>${fInt(total.count)}</strong> active</span><span><strong>${total.oldest === null ? DASH : fDur(total.oldest)}</strong> oldest</span><span class="${total.longRunning ? "warn" : "muted"}"><strong>${fInt(total.longRunning)}</strong> long-running</span>`;
-    renderActiveList($("live-active"), inf.items, `<p class="empty">No active proxy requests.</p>`);
+    const flightModels = [...new Set(inf.items.map((item) => item.model || "unknown model"))];
+    const oneModel = flightModels.length === 1;
+    $("request-overview").innerHTML = `<span><strong>${fInt(total.count)}</strong> active</span><span><strong>${total.oldest === null ? DASH : fDur(total.oldest)}</strong> oldest</span><span class="${total.longRunning ? "warn" : ""}"><strong>${fInt(total.longRunning)}</strong> over ${state.longRequestMinutes} min</span>`
+      + (oneModel ? `<span class="request-scope" title="All active requests use this model">${esc(flightModels[0])}</span>` : "");
+    renderActiveList($("live-active"), inf.items, `<p class="empty">No active proxy requests.</p>`, !oneModel);
     renderActiveActivity();
     const scoped = scopedFlights(s, state.model);
     const summary = flightSummary(scoped, state.longRequestMinutes);
@@ -296,16 +323,43 @@
     if (state.insight === "gufo" || state.insight === "cache") renderInsights();
   }
 
-  function activeRequestHtml(item) {
-    const preview = Array.from(item.question || "");
+  // One fixed-height row per request: age, phase, a one-line prompt preview and its context.
+  function activeRequestHtml(item, showModel = true) {
+    const preview = Array.from(promptPreview(item.question || ""));
     const unavailable = state.status?.content_capture?.enabled === false
       ? "Prompt unavailable. Enable content capture for future requests."
       : "Prompt text is unavailable for this request.";
     const prompt = item.question
-      ? `<details class="active-prompt"><summary><span class="active-prompt-preview">${esc(preview.slice(0, 160).join(""))}${preview.length > 160 ? "…" : ""}</span><span class="active-prompt-label">Prompt</span></summary><p>${esc(item.question)}</p>${item.question_truncated ? '<small>Prompt truncated at the capture limit.</small>' : ""}</details>`
+      ? `<details class="active-prompt"><summary><span class="active-prompt-preview">${esc(preview.slice(0, 160).join(""))}${preview.length > 160 ? "…" : ""}</span><span class="active-prompt-label">Hide prompt</span></summary><p>${esc(item.question)}</p>${item.question_truncated ? '<small>Prompt truncated at the capture limit.</small>' : ""}</details>`
       : `<p class="active-prompt-note">${unavailable}</p>`;
     const longRunning = item.elapsed_ms >= state.longRequestMinutes * 60000;
-    return `<div class="active-request${longRunning ? " request-long" : ""}"><div class="active-row"><span>${esc(item.model || "unknown model")} · ${esc(ENDPOINT_SHORT[item.endpoint] || item.endpoint)}${item.is_streaming ? " · stream" : ""}</span><span>${longRunning ? '<strong class="long-running-label">Long-running</strong> · ' : ""}${esc(item.phase || "waiting")} · ${fDur(item.elapsed_ms)}</span></div>${prompt}</div>`;
+    const phase = ["waiting", "prefill", "generating"].includes(item.phase) ? item.phase : "waiting";
+    const p = item.prompt_progress;
+    const hasProgress = phase === "prefill" && p && Number.isFinite(p.total) && p.total > 0;
+    const share = (v) => Number.isFinite(v) ? Math.max(0, Math.min(100, (v / p.total) * 100)) : 0;
+    const cached = hasProgress ? share(p.cache) : 0;
+    const bar = hasProgress
+      ? `<div class="prefill-bar" role="img" aria-label="Prefill ${Math.round(share(p.processed))}% processed"><span class="prefill-cached" style="width:${cached.toFixed(1)}%"></span><span class="prefill-done" style="width:${Math.max(0, share(p.processed) - cached).toFixed(1)}%"></span></div>`
+      : "";
+    const meta = [
+      showModel ? esc(item.model || "unknown model") : "",
+      esc(ENDPOINT_SHORT[item.endpoint] || item.endpoint || ""),
+      item.is_streaming ? "stream" : "",
+      hasProgress ? `${fCompact(p.cache)} cached · ${fCompact(p.processed)} of ${fCompact(p.total)} processed` : "",
+    ].filter(Boolean).join(" · ");
+    return `<div class="active-request${longRunning ? " request-long" : ""}">`
+      + `<span class="active-age"${longRunning ? ' title="Long-running"' : ""}>${fDur(item.elapsed_ms)}${longRunning ? '<span class="sr"> long-running</span>' : ""}</span>`
+      + `<span class="phase-pill phase-${phase}">${phase}</span>`
+      + `<div class="active-body">${prompt}${meta ? `<div class="active-meta">${meta}</div>` : ""}${bar}</div></div>`;
+  }
+
+  // Agent prompts open with markdown headings and format instructions; the preview skips
+  // them so rows show what the request is about. The expanded prompt keeps the full text.
+  const PROMPT_BOILERPLATE = /^(?:#{1,6}\s|[-=*_]{3,}$|(?:return|respond|reply|output|answer)\b[^.\n]{0,40}\bjson\b)/i;
+  function promptPreview(text) {
+    const lines = String(text).split("\n").map((line) => line.trim()).filter(Boolean);
+    const useful = lines.filter((line) => !PROMPT_BOILERPLATE.test(line));
+    return (useful.length ? useful : lines).join(" ").replace(/\s+/g, " ");
   }
 
   function renderActiveActivity() {
@@ -315,14 +369,14 @@
         (state.filter === "content" && item.question)));
     const el = $("activity-active");
     el.hidden = !items.length;
-    renderActiveList(el, items);
+    renderActiveList(el, items, "", !state.model && new Set(items.map((item) => item.model)).size > 1);
   }
 
-  function renderActiveList(el, items, empty = "") {
+  function renderActiveList(el, items, empty = "", showModel = true) {
     // Preserve expanded prompts and keyboard focus across status refreshes.
     const expanded = new Set(Array.from(el.querySelectorAll("details[open]")).map((d) => d.closest("[data-flight-id]").dataset.flightId));
     const focused = el.contains(document.activeElement) ? document.activeElement.closest("[data-flight-id]")?.dataset.flightId : null;
-    el.innerHTML = items.length ? [...items].sort((a, b) => b.elapsed_ms - a.elapsed_ms || a.id - b.id).map((item) => `<div data-flight-id="${item.id}">${activeRequestHtml(item)}</div>`).join("") : empty;
+    el.innerHTML = items.length ? [...items].sort((a, b) => b.elapsed_ms - a.elapsed_ms || a.id - b.id).map((item) => `<div data-flight-id="${item.id}">${activeRequestHtml(item, showModel)}</div>`).join("") : empty;
     el.querySelectorAll("[data-flight-id]").forEach((row) => {
       if (expanded.has(row.dataset.flightId)) row.querySelector("details")?.setAttribute("open", "");
       if (focused === row.dataset.flightId) row.querySelector("summary")?.focus({ preventScroll: true });
@@ -426,7 +480,7 @@
     engine: "Processing and queued are Gufo-wide values from /metrics. The prefill and decode gauges report the engine's latest rate and may read zero while idle. They are not selected-range averages. A dash means the engine did not provide the reading.",
     host: "CPU and RAM come from Linux /proc. AMD GPU busy, VRAM, and GTT come from /sys/class/drm when accessible to the dashboard process. Values are current snapshots and are not stored. A dash means unavailable.",
     active: "Requests currently open through this dashboard proxy. Traffic sent directly to Gufo is not listed here.",
-    test: "Sends one non-streaming Chat Completions request through this dashboard proxy using the current model. Projection Off sends an explicit projection:false; On sends projection:true. Either works on this page's port. The request appears in Activity. If Gufo requires a client API key, use your normal client instead.",
+    test: "Sends one non-streaming Chat Completions request through this dashboard proxy using the current model, or the one picked when several are serving. Projection Off sends an explicit projection:false; On sends projection:true. Either works on this page's port. The request appears in Activity. If Gufo requires a client API key, use your normal client instead.",
   };
   document.querySelectorAll("[data-help]").forEach((button) => button.addEventListener("click", () => {
     $("help-heading").textContent = button.closest(".panel")?.querySelector("h2")?.textContent || "Metric help";
@@ -541,7 +595,9 @@
     const contextSummary = perModelContexts.length
       ? perModelContexts.map(([model, tokens]) => `${model}: ${contextLabel(tokens)}`).join(" · ")
       : contextLabel(info.context_tokens);
-    $("config-summary").textContent = [contextSummary, sessionSummary].filter(Boolean).join(" · ");
+    // Per-model context and sessions show on each backend row; the summary names the config.
+    $("config-summary").textContent = activeConfig?.label
+      || (perModelContexts.length > 1 || perModelSessions.length > 1 ? "" : [contextSummary, sessionSummary].filter(Boolean).join(" · "));
     $("config-summary").title = activeConfig?.label || "Current settings";
     if (!renderConfigControls(info)) {
       $("context-feedback").textContent = state.contextError || info.last_error || "Loading a config stops the running servers; dashboard history remains.";
@@ -714,9 +770,35 @@
       $("host-note").textContent = "Host telemetry unavailable.";
     }
   }
+  // Every ready model can be tested. The choice survives refreshes while that model
+  // still serves; otherwise it falls back to the primary model.
+  function testModels(s) {
+    const serving = Object.keys(s.per_model || {});
+    return serving.length ? serving : s.model ? [s.model] : [];
+  }
+  function renderTestModels(s) {
+    const models = testModels(s);
+    if (!models.includes(state.testModel)) state.testModel = models.includes(s.model) ? s.model : models[0] || null;
+    const several = models.length > 1;
+    const select = $("test-model-select");
+    if (select.dataset.models !== models.join("\n")) {
+      select.replaceChildren(...models.map((model) => new Option(model, model)));
+      select.dataset.models = models.join("\n");
+    }
+    select.value = state.testModel || "";
+    $("test-model-wrap").hidden = !several;
+    $("test-model").hidden = several;
+    $("test-model").textContent = state.testModel || "No model loaded";
+    $("test-heading").textContent = several ? "Test a model" : "Test the current model";
+    $("test-send").disabled = state.testPending || !s.online || !state.testModel;
+  }
+  $("test-model-select").addEventListener("change", () => {
+    state.testModel = $("test-model-select").value || null;
+  });
+
   $("test-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    const model = state.status?.model;
+    const model = state.testModel;
     if (!model) return;
     const prompt = $("test-prompt").value.trim();
     if (!prompt) return;
@@ -725,7 +807,7 @@
     const send = $("test-send");
     state.testPending = true;
     send.disabled = true;
-    $("test-result").textContent = `Waiting for Gufo · projection ${projected ? "on" : "off"}…`;
+    $("test-result").textContent = `Waiting for ${model} · projection ${projected ? "on" : "off"}…`;
     try {
       const response = await fetch("/v1/chat/completions", {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -734,12 +816,12 @@
       const body = await response.json();
       if (!response.ok) throw new Error(body.error?.message || body.detail || `HTTP ${response.status}`);
       const content = body.choices?.[0]?.message?.content;
-      $("test-result").textContent = `${projected ? "Projected" : "Plain"} response\n\n${typeof content === "string" ? content : "Gufo returned no text response."}`;
+      $("test-result").textContent = `${model} · ${projected ? "projected" : "plain"} response\n\n${typeof content === "string" ? content : "Gufo returned no text response."}`;
     } catch (error) {
-      $("test-result").textContent = `${projected ? "Projected" : "Plain"} test failed: ${error.message}`;
+      $("test-result").textContent = `${model} · ${projected ? "projected" : "plain"} test failed: ${error.message}`;
     } finally {
       state.testPending = false;
-      send.disabled = !state.status?.online || !state.status?.model;
+      send.disabled = !state.status?.online || !state.testModel;
       loadNewer().catch(() => {});
     }
   });
