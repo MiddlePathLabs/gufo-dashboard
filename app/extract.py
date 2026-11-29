@@ -143,15 +143,23 @@ def strip_model_suffix(model: str, suffix: str) -> str:
 
 
 def analyze_request(
-    kind: str, body: bytes, *, default_projection: bool = False, model_suffix: str = ""
+    kind: str,
+    body: bytes,
+    *,
+    default_projection: bool = False,
+    force_projection_off: bool = False,
+    model_suffix: str = "",
 ) -> RequestInfo:
     """Parse the request JSON once; decide on usage and projection injection.
 
     Only `stream`, `stream_options`, `projection`, `model` and image parts are
     looked at. With `default_projection`, a chat request without a
     `projection` field gets `"projection": true`, and a `model` ending in
-    `model_suffix` (the projection port's alias) is forwarded without it. The
-    parsed object is dropped before returning.
+    `model_suffix` (the projection port's alias) is forwarded without it.
+    With `force_projection_off` (the plain port of a projection split), such a
+    request instead gets `"projection": false`, so a Gufo started with
+    `--projection-default-on` cannot steer it. The parsed object is dropped
+    before returning.
     """
     info = RequestInfo(kind=kind, body=body)
     try:
@@ -178,9 +186,11 @@ def analyze_request(
                 new_so["include_usage"] = True
                 obj["stream_options"] = new_so
                 inject_usage = True
-    inject_projection = default_projection and kind in PROJECTABLE and projection is None
+    inject_projection = (
+        projection is None and kind in PROJECTABLE and (default_projection or force_projection_off)
+    )
     if inject_projection:
-        obj["projection"] = True
+        obj["projection"] = default_projection
     alias = obj.get("model")
     served = strip_model_suffix(alias, model_suffix) if isinstance(alias, str) else alias
     unalias = served != alias
@@ -195,7 +205,7 @@ def analyze_request(
         else:
             info.injected = inject_usage
             if inject_projection:
-                info.projection = True
+                info.projection = default_projection
             if unalias:
                 info.model = as_str(obj["model"], 128)
     return info

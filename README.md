@@ -31,6 +31,12 @@ identifiers are anonymized; these figures illustrate the interface, not a benchm
 - Separates current engine and host readings from historical request analysis.
   The Live operations view shows Gufo-wide processing and queue counts, Linux
   CPU and RAM, and AMD GPU utilization, VRAM, and GTT when sysfs exposes them.
+  Active requests lead the view, oldest first, with prompt previews when capture
+  is enabled. A configurable elapsed-time threshold (five minutes by default)
+  flags long-running requests, including queue time; it does not diagnose a
+  stalled model. Configuration controls expand from a compact current-settings
+  summary. Backend availability shows partial outages and, when the controller
+  lists expected model IDs, distinguishes standby servers.
   A short test prompt can be sent through the proxy and inspected in Activity.
   When the projection listener is configured, the test form offers plain and
   projected modes. It sends an explicit `projection` value on the current port,
@@ -123,7 +129,55 @@ compression are negotiated independently on each side. The dashboard's
 Uvicorn server defaults to a 16 MiB inbound WebSocket message limit; larger
 client messages require changing the server's WebSocket configuration.
 
+### Multiple model backends
+
+The default setup uses just `GUFO_BASE_URL`; no model-config controller or
+projection listener is required. To route several servers through the same
+client-facing URL, set additional backend URLs in your environment:
+
+```dotenv
+GUFO_BASE_URL=http://127.0.0.1:8080
+GUFO_EXTRA_BACKENDS=http://127.0.0.1:8083,http://127.0.0.1:8084
+```
+
+Use HTTP(S) base URLs without `/v1`. Each backend advertises its model IDs through
+`/v1/models`; the dashboard merges these listings and selects the backend using
+the request's JSON `model` field, including endpoints that do not produce stats.
+Client credentials and unrecorded request bodies pass through unchanged. Requests without a model, non-JSON bodies, and WebSocket connections use the primary
+backend: the first configured backend whose model listing responds. Give models
+unique IDs; if several backends advertise the same ID, the first one wins.
+Model IDs extracted from inspectable JSON request bodies, or from model-detail
+paths, never fall back to another server: a previously advertised
+model whose listing disappears returns `503 model_unavailable`; an unknown ID
+returns `404 model_not_found`. Successful discovery restores routing automatically.
+Discovery history is held in memory; a model absent since dashboard startup is
+unknown until first advertised. Bodies over `MAX_INSPECT_BODY_BYTES`, non-JSON
+bodies, and requests without an extractable model ID use the primary backend;
+the dashboard cannot validate their intended model.
+
+The dashboard polls all backends for counters and live processing/queue counts.
+When several models are serving, request analysis defaults to **All models**.
+Select a model for its performance cards; the live panel shows each serving
+engine separately. Explicit filter selections are preserved while the page is
+open. Unattributed-token estimates are unavailable with multiple backends because
+each engine has independent counter resets.
+
+Both plain and projection listeners use the same backend registry. Each projected
+model needs its matching projection vector loaded on its backend. For Chat
+Completions on the projection port, aliases are normalized once, so
+served IDs can themselves end in `-projection`. Unrecorded endpoints are
+forwarded unchanged: send their served IDs through the plain listener.
+Model-config switching is a separate, optional [controller capability](docs/context-control.md#model-configurations);
+routing multiple backends does not require a restart adapter.
+
 ### Projection port
+
+> **Experimental.** Runtime residual projection (`--projection-vector`,
+> `--projection-default-on`) is not in upstream Gufo yet; it needs a Gufo build
+> that adds it. Upstream Gufo ignores the `projection` field, so with
+> `PROJECTION_PORT` set against it, requests on the projection port run
+> unsteered while the dashboard still records them as projected. Leave
+> `PROJECTION_PORT` empty unless your Gufo build supports projection.
 
 Gufo builds with a runtime residual projection (`--projection-vector`) steer a
 Chat Completions request only when its body sets `"projection": true`. Set
@@ -132,13 +186,18 @@ cannot add the field themselves:
 
 ```text
 http://localhost:8082/v1    # projected
-http://localhost:8081/v1    # unchanged
+http://localhost:8081/v1    # unsteered
 ```
 
 On that port the dashboard adds `"projection": true` to `/v1/chat/completions`
 requests that leave the field out or null; an explicit `"projection": false`
-still opts out. Both ports share one Gufo server and one loaded model, and both
-are recorded. Gufo reads the field only on Chat Completions, so the projection
+still opts out. While `PROJECTION_PORT` is set, the main port adds
+`"projection": false` to such requests instead, so a Gufo started with
+`--projection-default-on` cannot steer them and the two ports stay a clean A/B;
+an explicit `"projection": true` on the main port is still honored. Without
+`PROJECTION_PORT` the main port forwards bodies untouched. Both ports share the
+configured Gufo backends, and requests on both are recorded. Gufo reads the field
+only on Chat Completions, so the projection
 port answers Responses, Messages, Completions and `/completion` requests with
 `400 projection_unsupported_endpoint` instead of running them unsteered, and
 closes WebSocket proxy connections. Other routes, such as `/v1/models`, and the
@@ -197,8 +256,10 @@ Select an **Activity** request and open **Content** to view the latest user
 message and generated answer. Each selection starts on Metrics; text appears
 only when you open Content. **With content** filters requests with retained text;
 **Incomplete** filters partial or truncated captures. Lifecycle events remain
-visible in both filters. Content becomes available after the request ends,
-including when a streamed answer is interrupted.
+visible in both filters. While a request is in flight, Activity and Live operations show its latest user
+prompt with an expandable preview when capture is enabled. Completed content
+becomes available in the Content view after the request ends, including when a
+streamed answer is interrupted.
 
 Capture stores the latest user message and visible answer (first completion
 choice). It excludes images, attachments, tool payloads, separate reasoning

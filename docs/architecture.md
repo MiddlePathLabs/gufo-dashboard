@@ -45,6 +45,13 @@ bytes, subject to these exceptions:
   This reserializes the request JSON and can buffer until an SSE event ends.
 - Client credentials are forwarded. `GUFO_API_KEY` is used only by the poller.
 - Redirects are returned to the client rather than followed.
+- With multiple backends, model IDs extracted from inspectable JSON bodies
+  or model-detail paths must match a current advertised route. A previously seen model that disappears returns `503 model_unavailable`;
+  an unknown model returns `404 model_not_found`. These requests never fall back
+  to the primary model. Bodies over `MAX_INSPECT_BODY_BYTES`, non-JSON bodies,
+  and requests without an extractable model ID use the primary backend because
+  their intended model cannot be validated. Routing errors for recorded
+  endpoints appear in Activity.
 - Upstream connection failures produce a local `502` JSON error. Failures after
   response headers have been sent can end the stream; they cannot change its status.
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -168,8 +169,15 @@ def test_completions_stream_now_has_timings() -> None:
 def test_dashboard_assets_revalidate_after_upgrade(dash: Dash) -> None:
     with dash.client() as client:
         index = client.get("/")
-        assert "/static/app.js?v=20261107-context-profiles" in index.text
-        for path in ("/static/app.js?v=20261107-context-profiles", "/static/app.css"):
+        assets = re.findall(
+            r'(/static/(?:app\.js|app\.css|observability\.js)\?v=[^"]+)', index.text
+        )
+        assert {path.split("?")[0] for path in assets} == {
+            "/static/app.js",
+            "/static/app.css",
+            "/static/observability.js",
+        }
+        for path in assets:
             response = client.get(path)
             assert response.status_code == 200
             assert response.headers["cache-control"] == "no-cache"

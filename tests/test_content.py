@@ -254,8 +254,14 @@ def test_retention_migration_clear_and_queue_budget(tmp_path: Path) -> None:
     conn.close()
 
 
+@pytest.mark.parametrize("clear_endpoint", ["/api/content/clear", "/api/stats/clear"])
+@pytest.mark.parametrize("capture_enabled", [True, False])
 def test_bulk_clear_suppresses_inflight_content(
-    tmp_path: Path, fake: FakeGufo, fake_server: ServerThread
+    tmp_path: Path,
+    fake: FakeGufo,
+    fake_server: ServerThread,
+    clear_endpoint: str,
+    capture_enabled: bool,
 ) -> None:
     import threading
 
@@ -272,7 +278,7 @@ def test_bulk_clear_suppresses_inflight_content(
         yield b"data: [DONE]\n\n"
 
     fake.override = lambda request, body: StreamingResponse(gen(), media_type="text/event-stream")
-    d = make_dash(tmp_path, fake_server.url, capture_content=True)
+    d = make_dash(tmp_path, fake_server.url, capture_content=capture_enabled)
 
     def send() -> None:
         with d.client() as client:
@@ -289,7 +295,14 @@ def test_bulk_clear_suppresses_inflight_content(
         worker.start()
         assert started.wait(3)
         with d.client() as client:
-            assert client.post("/api/content/clear", json={"confirm": "clear"}).status_code == 200
+            live = client.get("/api/status")
+            assert live.headers["cache-control"] == "no-store"
+            item = live.json()["in_flight"]["items"][0]
+            assert item["id"] > 0
+            assert item["question"] == ("INFLIGHT-QUESTION" if capture_enabled else None)
+            assert item["question_truncated"] is False
+            assert client.post(clear_endpoint, json={"confirm": "clear"}).status_code == 200
+            assert client.get("/api/status").json()["in_flight"]["items"][0]["question"] is None
             gate.set()
             worker.join(3)
             ident = d.wait_rows(1)[0]["id"]

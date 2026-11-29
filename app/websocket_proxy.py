@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import anyio
@@ -14,12 +15,18 @@ from .proxy import filter_headers
 
 
 class WebSocketProxy:
-    def __init__(self, base_url: str, connect_timeout: float) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        connect_timeout: float,
+        base_url_fn: Callable[[], str] | None = None,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.connect_timeout = connect_timeout
+        self.base_url_fn = base_url_fn  # several backends: the primary
 
     def _url(self, scope: Scope) -> str:
-        base = urlsplit(self.base_url)
+        base = urlsplit(self.base_url_fn() if self.base_url_fn is not None else self.base_url)
         scheme = {"http": "ws", "https": "wss"}[base.scheme]
         path = scope.get("raw_path")
         # ASGI raw_path preserves percent-encoding; path is the fallback if unavailable.

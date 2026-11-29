@@ -95,8 +95,12 @@ statistics; Clear stats deletes content too. Bulk clears suppress content from
 requests that were already in flight when the clear began. New requests may add
 content afterward. Turning capture off does not delete previous captures.
 
-Content is fetched on demand with `Cache-Control: no-store` and rendered as plain
-text. No transcript is saved in browser storage. Everyone with dashboard network
+With capture enabled, `/api/status` includes the bounded latest user prompt for
+each active proxy request. Activity and Live operations render expandable plain
+text previews. These transient prompts disappear when requests finish; bulk
+content or statistics clearing also removes them from active requests. Status
+and completed-content responses use `Cache-Control: no-store`. Completed
+content is fetched on demand and rendered as plain text. No transcript is saved in browser storage. Everyone with dashboard network
 access can read it; UI concealment is not access control. Keep the database and
 its backups private. Deletion is logical, not secure erasure of SQLite pages,
 WAL files, disk blocks, backups, or snapshots. Screenshots and copied text also
