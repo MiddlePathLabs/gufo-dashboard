@@ -288,7 +288,19 @@ def test_multi_backend_metrics_are_polled_independently(tmp_path: Path) -> None:
             assert p.online
             assert set(p.status()["per_model"]) == {"qwen"}
             assert p.counters == {"prompt": 20, "predicted": 10}
+            backends = {b["model"]: b for b in p.status()["backends"]}
+            assert backends["qwen"]["online"] is True
+            assert backends["inkling"]["online"] is False
+            assert backends["inkling"]["last_error"] == "ready_http_503"
+            assert "url" not in backends["inkling"]
+            down.clear()
+            await p.poll_once()
+            assert all(b["online"] for b in p.status()["backends"])
             down.add("qwen")
+            await p.poll_once()
+            assert p.model == "inkling"
+            assert p.status()["context_length"] == 131072
+            down.update(("qwen", "inkling"))
             await p.poll_once()
             assert not p.online
             assert p.counters is None

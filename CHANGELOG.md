@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Show bounded, opt-in active prompt previews in Activity and Live operations;
+  bulk content/statistics clears also remove in-flight text. Status responses
+  use `Cache-Control: no-store`.
+- Reject unknown or unavailable inspectable model IDs instead of silently routing
+  them to another backend, including projection aliases.
+- Surface partial backend outages and long-running requests, compact configuration
+  controls, and preserve independently configured model contexts and sessions.
+- Allow session-only changes at an unlisted running context, hide controls when
+  that context is unknown, and prevent stale controller/status notices.
+
 - Route optional additional Gufo backends by JSON model ID, including unrecorded
   endpoints; retain single-backend defaults and normalize projection aliases once.
 - Collect metrics from every configured backend and show each ready engine in

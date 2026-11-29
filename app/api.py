@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 import httpx
 from fastapi import APIRouter, Body, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from . import stats
 from .cache_pressure import read_cache_pressure
@@ -158,7 +158,8 @@ async def load_model_config(request: Request, payload: ClearBody) -> dict[str, A
 
 
 @router.get("/status")
-def status(request: Request) -> dict[str, Any]:
+def status(request: Request, response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
     ctx = _ctx(request)
     poller = ctx.poller
     inflight = ctx.inflight.snapshot()
@@ -195,6 +196,9 @@ def status(request: Request) -> dict[str, Any]:
             "per_model": per_model,
             "items": [
                 {
+                    "id": f.id,
+                    "question": f.question,
+                    "question_truncated": f.question_truncated,
                     "endpoint": f.endpoint,
                     "model": f.model,
                     "is_streaming": f.is_streaming,
@@ -250,7 +254,16 @@ def models(request: Request) -> dict[str, Any]:
         if backends is not None
         else ([current] if current else [])
     )
-    return {"models": sorted(set(seen) | set(serving)), "current": current, "serving": serving}
+    known = sorted(set(seen) | set(serving))
+    poller = _ctx(request).poller
+    if _ctx(request).settings.enable_poller and poller.last_poll_ms is not None:
+        ready = (
+            set(poller.status()["per_model"])
+            if poller.backend_pollers
+            else ({current} if poller.online else set())
+        )
+        serving = [model for model in serving if model in ready]
+    return {"models": known, "current": current, "serving": serving}
 
 
 @router.get("/summary")
@@ -373,6 +386,7 @@ async def delete_request_content(request: Request, ident: int) -> JSONResponse:
 async def clear_content(request: Request, payload: ClearBody) -> JSONResponse:
     if not isinstance(payload, dict) or payload.get("confirm") != "clear":
         raise HTTPException(400, 'body must be {"confirm": "clear"}')
+    _ctx(request).inflight.clear_content()
     await _ctx(request).writer.delete_content()
     return JSONResponse({"status": "cleared"}, headers={"Cache-Control": "no-store"})
 
@@ -408,6 +422,7 @@ async def clear(request: Request, payload: ClearBody) -> dict[str, str]:
     if not isinstance(payload, dict) or payload.get("confirm") != "clear":
         raise HTTPException(400, 'body must be {"confirm": "clear"}')
     ctx = _ctx(request)
+    ctx.inflight.clear_content()
     await ctx.writer.clear()
     ctx.poller.reset_baseline()
     return {"status": "cleared"}

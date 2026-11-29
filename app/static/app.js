@@ -36,8 +36,8 @@
     contextError: "",
     contextChoice: null,
     sessionsChoice: null, // session count picked; null = follow the running count // size picked in the dropdown; null = follow the running size
+    longRequestMinutes: [1, 5, 10, 30].includes(Number(store.get("longRequestMinutes", "5"))) ? Number(store.get("longRequestMinutes", "5")) : 5,
     configChoice: null, // model config picked; null = follow the running one
-    models: [],
   };
 
   // ------------------------------------------------------------------ utils
@@ -203,13 +203,57 @@
     $("favicon").href = `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='9' width='3' height='6' fill='${fill}'/%3E%3Crect x='6.5' y='5' width='3' height='10' fill='${fill}'/%3E%3Crect x='12' y='1' width='3' height='14' fill='${fill}'/%3E%3C/svg%3E`;
   }
 
+  // Model scope, availability and warning thresholds share one definition per view.
+  function scopedFlights(s, model) {
+    return (s.in_flight?.items || []).filter((item) => !model || item.model === model);
+  }
+
+  function flightSummary(items, minutes) {
+    return {
+      count: items.length,
+      oldest: items.length ? Math.max(...items.map((item) => item.elapsed_ms)) : null,
+      longRunning: items.filter((item) => item.elapsed_ms >= minutes * 60000).length,
+    };
+  }
+
+  function backendHealth(s, info) {
+    const backends = s.backends || [];
+    const config = info?.configs?.find((c) => c.name === info.config);
+    const expected = Array.isArray(config?.models) ? config.models : [];
+    const rows = backends.map((backend) => ({
+      ...backend,
+      label: backend.model || `Backend ${backend.id}`,
+      standby: expected.length > 0 && !expected.includes(backend.model) && backend.online !== true,
+    }));
+    for (const model of expected) {
+      if (!rows.some((row) => row.model === model)) rows.push({model, label: model, online: false, standby: false});
+    }
+    const checked = expected.length ? rows.filter((row) => expected.includes(row.model)) : rows;
+    const ready = checked.filter((row) => row.online === true).length;
+    const pending = checked.some((row) => row.online == null);
+    const status = info?.switching ? "switching" : !checked.length ? (s.online ? "online" : "offline")
+      : ready === checked.length ? "online" : ready ? "degraded" : pending ? "checking" : "offline";
+    return {status, rows, ready, total: checked.length};
+  }
+
+  function renderAvailability(s) {
+    if (state.refreshErrors?.has("/api/status")) return;
+    const health = backendHealth(s, state.contextInfo);
+    $("status-dot").className = "dot " + ({online: "dot-ok", degraded: "dot-warn", switching: "dot-warn", offline: "dot-bad"}[health.status] || "dot-unknown");
+    $("status-text").textContent = health.status;
+    $("status-text").className = health.status === "degraded" ? "warn" : health.status === "offline" ? "status-down" : "";
+    $("status-text").title = health.total ? `${health.ready} of ${health.total} expected backends ready` : "";
+    $("backend-status").innerHTML = health.rows.map((row) => {
+      const label = row.online === true ? "Ready" : row.standby ? "Standby" : row.online == null ? "Checking" : "Unavailable";
+      const tone = row.online === true || row.standby || row.online == null ? "" : "backend-unavailable";
+      return `<div class="backend-row ${tone}"><span>${esc(row.label)}</span><strong>${label}</strong></div>`;
+    }).join("");
+  }
+
   function renderStatus(s) {
-    const dot = $("status-dot");
-    dot.className = "dot " + (s.online ? "dot-ok" : "dot-bad");
-    $("status-text").textContent = s.online ? "online" : "offline";
-    $("status-text").className = s.online ? "" : "status-down";
+    renderAvailability(s);
     const serving = Object.keys(s.per_model || {});
-    const live = state.model ? s.per_model?.[state.model] || s : s;
+    const live = state.model ? (s.per_model?.[state.model] || (state.model === s.model && !s.backends?.some((b) => b.model === state.model && b.online !== true) ? s : {})) : s;
     $("cur-model").textContent = serving.length > 1 ? serving.join(" + ") : s.model || DASH;
     $("cur-model").title = serving.length > 1 ? serving.join(" + ") : s.model || "";
     $("gufo-version").textContent = s.gufo_version || DASH;
@@ -225,22 +269,25 @@
     $("live-engines").innerHTML = serving.length > 1 ? serving.map((model) => {
       const engine = s.per_model[model];
       const rate = (value) => isNum(value) ? `${fTps(value)} tok/s` : DASH;
-      return `<div class="model-h">${esc(model)}</div><div class="live-readings">`
+      return `<section class="engine-readings"><h3 class="engine-model">${esc(model)}</h3><div class="live-readings">`
         + `<div><span>Processing</span><strong>${fInt(engine.upstream_requests?.processing)}</strong></div>`
         + `<div><span>Queued</span><strong>${fInt(engine.upstream_requests?.deferred)}</strong></div>`
         + `<div><span>Prefill gauge</span><strong>${rate(engine.gauges?.last_request_prefill_tps)}</strong></div>`
-        + `<div><span>Decode gauge</span><strong>${rate(engine.gauges?.last_request_decode_tps)}</strong></div></div>`;
+        + `<div><span>Decode gauge</span><strong>${rate(engine.gauges?.last_request_decode_tps)}</strong></div></div></section>`;
     }).join("") : "";
     $("test-model").textContent = s.model || "No model loaded";
     $("test-send").disabled = state.testPending || !s.online || !s.model;
     renderContextControls();
 
     const inf = s.in_flight || { count: 0, items: [] };
-    const active = inf.items;
-    $("live-active").innerHTML = active.length ? active.map((i) => `<div class="active-row"><span>${esc(i.model || "unknown model")} · ${esc(ENDPOINT_SHORT[i.endpoint] || i.endpoint)}${i.is_streaming ? " · stream" : ""}</span><span>${esc(i.phase || "running")} · ${fDur(i.elapsed_ms)}</span></div>`).join("") : `<p class="empty">No active proxy requests.</p>`;
-    const scoped = state.model ? (inf.per_model?.[state.model] || 0) : inf.count;
-    setCard("inflight", fInt(scoped), inf.items.length ? `oldest ${fDur(Math.max(...inf.items.map((i) => i.elapsed_ms)))}` : state.model && inf.count !== scoped ? `${inf.count} total` : "idle");
-    const progress = inf.items.filter((i) => (!state.model || i.model === state.model) && i.phase === "prefill" && i.prompt_progress);
+    const total = flightSummary(inf.items, state.longRequestMinutes);
+    $("request-overview").innerHTML = `<span><strong>${fInt(total.count)}</strong> active</span><span><strong>${total.oldest === null ? DASH : fDur(total.oldest)}</strong> oldest</span><span class="${total.longRunning ? "warn" : "muted"}"><strong>${fInt(total.longRunning)}</strong> long-running</span>`;
+    renderActiveList($("live-active"), inf.items, `<p class="empty">No active proxy requests.</p>`);
+    renderActiveActivity();
+    const scoped = scopedFlights(s, state.model);
+    const summary = flightSummary(scoped, state.longRequestMinutes);
+    setCard("inflight", fInt(summary.count), summary.oldest !== null ? `oldest ${fDur(summary.oldest)}` : "idle");
+    const progress = scoped.filter((i) => i.phase === "prefill" && i.prompt_progress);
     if (progress.length) {
       const item = progress.sort((a, b) => a.started_at_ms - b.started_at_ms)[0];
       const p = item.prompt_progress;
@@ -248,6 +295,47 @@
     }
     if (state.insight === "gufo" || state.insight === "cache") renderInsights();
   }
+
+  function activeRequestHtml(item) {
+    const preview = Array.from(item.question || "");
+    const unavailable = state.status?.content_capture?.enabled === false
+      ? "Prompt unavailable. Enable content capture for future requests."
+      : "Prompt text is unavailable for this request.";
+    const prompt = item.question
+      ? `<details class="active-prompt"><summary><span class="active-prompt-preview">${esc(preview.slice(0, 160).join(""))}${preview.length > 160 ? "…" : ""}</span><span class="active-prompt-label">Prompt</span></summary><p>${esc(item.question)}</p>${item.question_truncated ? '<small>Prompt truncated at the capture limit.</small>' : ""}</details>`
+      : `<p class="active-prompt-note">${unavailable}</p>`;
+    const longRunning = item.elapsed_ms >= state.longRequestMinutes * 60000;
+    return `<div class="active-request${longRunning ? " request-long" : ""}"><div class="active-row"><span>${esc(item.model || "unknown model")} · ${esc(ENDPOINT_SHORT[item.endpoint] || item.endpoint)}${item.is_streaming ? " · stream" : ""}</span><span>${longRunning ? '<strong class="long-running-label">Long-running</strong> · ' : ""}${esc(item.phase || "waiting")} · ${fDur(item.elapsed_ms)}</span></div>${prompt}</div>`;
+  }
+
+  function renderActiveActivity() {
+    const items = (state.status?.in_flight?.items || []).filter((item) =>
+      (!state.model || item.model === state.model) &&
+      (state.filter === "all" || (state.filter === "streaming" && item.is_streaming) ||
+        (state.filter === "content" && item.question)));
+    const el = $("activity-active");
+    el.hidden = !items.length;
+    renderActiveList(el, items);
+  }
+
+  function renderActiveList(el, items, empty = "") {
+    // Preserve expanded prompts and keyboard focus across status refreshes.
+    const expanded = new Set(Array.from(el.querySelectorAll("details[open]")).map((d) => d.closest("[data-flight-id]").dataset.flightId));
+    const focused = el.contains(document.activeElement) ? document.activeElement.closest("[data-flight-id]")?.dataset.flightId : null;
+    el.innerHTML = items.length ? [...items].sort((a, b) => b.elapsed_ms - a.elapsed_ms || a.id - b.id).map((item) => `<div data-flight-id="${item.id}">${activeRequestHtml(item)}</div>`).join("") : empty;
+    el.querySelectorAll("[data-flight-id]").forEach((row) => {
+      if (expanded.has(row.dataset.flightId)) row.querySelector("details")?.setAttribute("open", "");
+      if (focused === row.dataset.flightId) row.querySelector("summary")?.focus({ preventScroll: true });
+    });
+  }
+
+  // Request warning preferences
+  $("long-request-minutes").value = String(state.longRequestMinutes);
+  $("long-request-minutes").addEventListener("change", () => {
+    state.longRequestMinutes = Number($("long-request-minutes").value);
+    store.set("longRequestMinutes", String(state.longRequestMinutes));
+    if (state.status) renderStatus(state.status);
+  });
 
   // ------------------------------------------------------------------- cards
   function setCard(key, value, sub, cls) {
@@ -413,8 +501,10 @@
     const configs = (Array.isArray(info.configs) ? info.configs : []).filter((c) => typeof c?.name === "string");
     $("config-block").hidden = !configs.length;
     const contextual = info.context_control !== false;
-    $("context-block").hidden = !contextual;
-    if (!configs.length) return contextual;
+    $("context-block").hidden = !contextual && info.session_control !== true;
+    $("context-select-wrap").hidden = !contextual;
+    $("context-heading").textContent = contextual ? "Context size" : "Sessions per model";
+    if (!configs.length) return contextual || info.session_control === true;
     const busy = !!info.switching || state.contextRequesting;
     const running = configs.find((c) => c.name === info.config);
     $("config-current").textContent = busy ? "Switching…" : running ? running.label : "No config running";
@@ -429,15 +519,30 @@
     select.value = choice;
     select.disabled = busy;
     $("config-apply").disabled = busy || choice === info.config;
-    const models = (state.models || []).map((m) => m.id).filter(Boolean);
+    const models = (state.status?.backends || []).filter((backend) => backend.online === true).map((backend) => backend.model).filter(Boolean);
     $("config-models").textContent = models.length ? `Serving: ${models.join(", ")}` : "";
-    return contextual;
+    return contextual || info.session_control === true;
   }
 
   function renderContextControls() {
     const info = state.contextInfo;
     $("context-controls").hidden = !info?.available;
+    const notice = !info?.available ? state.contextError || ""
+      : state.contextError || info.last_error || (info.switching || state.contextRequesting ? "Restarting Gufo…" : "");
+    $("config-notice").textContent = notice;
+    $("config-notice").hidden = !notice;
     if (!info?.available) return;
+    const activeConfig = info.configs?.find((config) => config.name === info.config);
+    const perModelSessions = Object.entries(info.model_sessions || {}).filter(([, count]) => isNum(count));
+    const sessionSummary = perModelSessions.length
+      ? perModelSessions.map(([model, count]) => `${model}: ${sessionsLabel(count)}`).join(" · ")
+      : isNum(info.sessions) ? sessionsLabel(info.sessions) : "";
+    const perModelContexts = Object.entries(info.model_contexts || {}).filter(([, tokens]) => isNum(tokens));
+    const contextSummary = perModelContexts.length
+      ? perModelContexts.map(([model, tokens]) => `${model}: ${contextLabel(tokens)}`).join(" · ")
+      : contextLabel(info.context_tokens);
+    $("config-summary").textContent = [contextSummary, sessionSummary].filter(Boolean).join(" · ");
+    $("config-summary").title = activeConfig?.label || "Current settings";
     if (!renderConfigControls(info)) {
       $("context-feedback").textContent = state.contextError || info.last_error || "Loading a config stops the running servers; dashboard history remains.";
       return;
@@ -445,11 +550,15 @@
     const current = info.context_tokens;
     const counts = (Array.isArray(info.session_profiles) ? info.session_profiles : []).filter((n) => isNum(n) && n > 0);
     const hasSessions = counts.length > 0 && info.session_control !== false;
-    const running = hasSessions && isNum(info.sessions) ? ` · ${sessionsLabel(info.sessions)}` : "";
-    const label = contextLabel(current) + running;
-    const ready = state.status?.online && state.status?.context_length === current;
-    $("context-current").textContent = info.switching || state.contextRequesting ? "Restarting…" : ready ? `${label} active` : current ? `${label} loading…` : "Gufo unavailable";
-    $("context-feedback").textContent = state.contextError || info.last_error || (current && !ready ? "Gufo is loading the model. Dashboard proxying will resume when ready." : "Switching reloads Gufo; dashboard history remains.");
+    const running = sessionSummary ? ` · ${sessionSummary}` : "";
+    const label = contextSummary + running;
+    const engines = Object.values(state.status?.per_model || {});
+    const health = backendHealth(state.status || {}, info);
+    const ready = health.status === "online" && state.status?.online && (engines.length > 1
+      ? engines.every((engine) => engine.online && engine.context_length === current)
+      : state.status?.context_length === current);
+    $("context-current").textContent = info.switching || state.contextRequesting ? "Restarting…" : health.status === "degraded" ? `${label} · degraded` : ready ? `${label} active` : current ? `${label} loading…` : "Gufo unavailable";
+    $("context-feedback").textContent = state.contextError || info.last_error || (health.status === "degraded" ? `${health.ready} of ${health.total} expected models ready.` : current && !ready ? "Gufo is loading the model. Dashboard proxying will resume when ready." : "Switching reloads Gufo; dashboard history remains.");
     const profiles = (Array.isArray(info.profiles) ? info.profiles : []).filter((p) => isNum(p) && p > 0);
     const select = $("context-select");
     // Rebuild only when the advertised list changes, so polling never resets
@@ -460,7 +569,7 @@
       select.replaceChildren(...profiles.map((p) => new Option(contextOption(p), String(p))));
     }
     if (!profiles.includes(state.contextChoice)) state.contextChoice = null;
-    const choice = state.contextChoice ?? (profiles.includes(current) ? current : profiles[0]);
+    const choice = info.context_control === false ? current : (state.contextChoice ?? (profiles.includes(current) ? current : profiles[0]));
     if (choice !== undefined) select.value = String(choice);
     const busy = !!info.switching || state.contextRequesting;
     select.disabled = busy || !profiles.length;
@@ -485,22 +594,19 @@
       sessionsSelect.disabled = busy;
       const fit = $("context-fit");
       fit.dataset.verdict = fitVerdict(info, choice, sessions);
-      fit.textContent = fitNote(info, choice, sessions);
+      fit.textContent = health.total > 1 && fitVerdict(info, choice, sessions) === "unknown" ? "Context and sessions apply to each model. Memory fit has not been measured for this pair." : info.context_control === false ? "This session count applies to each model. Memory fit has not been measured for the pair." : fitNote(info, choice, sessions);
     }
     const same = choice === current && (!hasSessions || sessions === info.sessions);
     const refused = hasSessions && fitVerdict(info, choice, sessions) === "refused";
-    $("context-apply").disabled = busy || choice === undefined || same || refused;
+    $("context-apply").disabled = busy || !isNum(choice) || choice <= 0 || same || refused;
   }
 
   async function refreshContext() {
     try {
       state.contextInfo = await api("/api/context-profile");
-      if (state.contextInfo?.configs) {
-        const listing = await fetch("/v1/models").then((r) => (r.ok ? r.json() : null)).catch(() => null);
-        state.models = Array.isArray(listing?.data) ? listing.data : [];
-      }
       if (state.contextError === "Context control is unavailable.") state.contextError = "";
     } catch {
+      state.contextInfo = { available: false };
       state.contextError = "Context control is unavailable.";
     }
     renderContextControls();
@@ -556,7 +662,7 @@
   });
   $("context-apply").addEventListener("click", () => {
     const info = state.contextInfo;
-    const value = Number($("context-select").value);
+    const value = info?.context_control === false ? info.context_tokens : Number($("context-select").value);
     const sessions = $("sessions-wrap").hidden ? null : Number($("sessions-select").value);
     if (!value || state.contextRequesting || info?.switching) return;
     if (value === info?.context_tokens && (sessions === null || sessions === info?.sessions)) return;
@@ -565,7 +671,7 @@
     const target = contextLabel(value) + (sessions === null ? "" : ` · ${sessionsLabel(sessions)}`);
     $("context-dialog-title").textContent = `Switch Gufo to ${target}?`;
     const shared = sessions !== null && fitVerdict(info, value, sessions) === "shared";
-    $("context-dialog-body").textContent = "Gufo will restart and reload the model. Active requests will stop. The dashboard and its history will stay available."
+    $("context-dialog-body").textContent = (info.context_control === false ? "Both models will restart with these settings. Active requests will stop. The dashboard and its history will stay available." : "Gufo will restart and reload the model. Active requests will stop. The dashboard and its history will stay available.")
       + (shared ? " These sessions will share context memory, so long requests may wait." : "");
     $("context-dialog").returnValue = "";
     $("context-dialog").showModal();
@@ -1232,6 +1338,7 @@
       + statusDot(it) + `</button></div>`;
   }
   function renderFeed() {
+    renderActiveActivity();
     const f = state.feed;
     $("feed-endpoint-label").textContent = state.model ? "endpoint" : "endpoint · model";
     feedList.classList.toggle("all-models", !state.model);
@@ -1620,6 +1727,8 @@
     } catch {
       $("status-dot").className = "dot dot-unknown";
       $("status-text").textContent = "dashboard unreachable";
+      $("status-text").className = "";
+      $("status-text").title = "";
     }
   }
   async function refreshData() {

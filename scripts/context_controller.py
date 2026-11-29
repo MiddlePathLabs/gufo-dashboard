@@ -90,7 +90,7 @@ def current_state(driver: Path) -> tuple[int | None, int | None]:
     return context, sessions
 
 
-def list_configs(driver: Path) -> tuple[dict[str, str], ...]:
+def list_configs(driver: Path) -> tuple[dict[str, Any], ...]:
     """The driver's configs as ``{"name", "label"}``, in its order."""
     try:
         result = subprocess.run(
@@ -102,10 +102,19 @@ def list_configs(driver: Path) -> tuple[dict[str, str], ...]:
         return ()
     out = []
     for line in result.stdout.splitlines():
-        name, _, label = line.partition("\t")
+        fields = line.split("\t", 2)
+        name = fields[0]
+        label = fields[1] if len(fields) > 1 else name
         name = name.strip()
         if name and len(name) <= 64 and all(c.isalnum() or c in "-_" for c in name):
-            out.append({"name": name, "label": (label.strip() or name)[:120]})
+            item: dict[str, Any] = {"name": name, "label": (label.strip() or name)[:120]}
+            if len(fields) > 2:
+                models = [m.strip() for m in fields[2].split(",") if m.strip()]
+                if models and all(
+                    len(m) <= 128 and all(c.isalnum() or c in "_.:/-" for c in m) for m in models
+                ):
+                    item["models"] = models
+            out.append(item)
     return tuple(out)
 
 
@@ -124,7 +133,7 @@ def current_context(driver: Path) -> int | None:
     return current_state(driver)[0]
 
 
-def current_capabilities(driver: Path, state: tuple[int | None, int | None]) -> dict[str, bool]:
+def current_capabilities(driver: Path, state: tuple[int | None, int | None]) -> dict[str, Any]:
     """Optional per-config driver capabilities, with a legacy state fallback."""
     # Missing state can mean the server is stopped, not that switching is
     # unsupported. Only an explicit capability disables context control.
@@ -138,9 +147,28 @@ def current_capabilities(driver: Path, state: tuple[int | None, int | None]) -> 
         return fallback
     if not isinstance(body, dict):
         return fallback
-    return {
+    capabilities: dict[str, Any] = {
         key: body[key] if type(body.get(key)) is bool else value for key, value in fallback.items()
     }
+    for key, minimum, maximum in (
+        ("model_sessions", 1, MAX_SESSIONS),
+        ("model_contexts", MIN_CONTEXT, MAX_CONTEXT),
+    ):
+        values = body.get(key)
+        if (
+            isinstance(values, dict)
+            and values
+            and all(
+                isinstance(model, str)
+                and 0 < len(model) <= 128
+                and all(c.isalnum() or c in "_.:/-" for c in model)
+                and type(value) is int
+                and minimum <= value <= maximum
+                for model, value in values.items()
+            )
+        ):
+            capabilities[key] = values
+    return capabilities
 
 
 def read_memory(driver: Path) -> dict[str, Any] | None:
@@ -328,7 +356,7 @@ def create_handler(
     yarn_profile: int | None = None,
     session_profiles: tuple[int, ...] = (),
     memory: MemoryModel | None = None,
-    configs: tuple[dict[str, str], ...] = (),
+    configs: tuple[dict[str, Any], ...] = (),
 ) -> type[BaseHTTPRequestHandler]:
     switch_lock = threading.Lock()
     cache_lock = threading.Lock()
@@ -373,6 +401,7 @@ def create_handler(
                     if (
                         cache["config"] is not None
                         and cache["config"] != model.namespace
+                        and cache["capabilities"]["context"]
                         and not switch_lock.locked()
                     ):
                         model.select_namespace(cache["config"])
@@ -381,6 +410,7 @@ def create_handler(
                 if (
                     session_profiles
                     and not switch_lock.locked()
+                    and (not configs or cache["capabilities"]["context"])
                     and (not configs or cache["config"] is not None)
                 ):
                     refresh_memory(cache["value"])
@@ -451,15 +481,19 @@ def create_handler(
                 if session_profiles:
                     body["sessions"] = sessions
                     body["session_profiles"] = session_profiles
-                    body.update(model.describe(profiles, session_profiles))
+                    if not configs or cache["capabilities"]["context"]:
+                        body.update(model.describe(profiles, session_profiles))
                 if configs:
                     body["config"] = cache["config"]
                     body["configs"] = list(configs)
+                    for key in ("model_sessions", "model_contexts"):
+                        if key in cache["capabilities"]:
+                            body[key] = cache["capabilities"][key]
                     body["context_control"] = cache["capabilities"]["context"]
                     body["session_control"] = (
-                        body["context_control"]
-                        and bool(session_profiles)
+                        bool(session_profiles)
                         and cache["capabilities"]["sessions"]
+                        and (cache["capabilities"]["context"] or context is not None)
                     )
             self._json(200, body)
 
@@ -503,14 +537,16 @@ def create_handler(
             state = cached_state()
             with cache_lock:
                 capabilities = cache["capabilities"].copy()
-            if configs and not capabilities["context"]:
-                self._json(
-                    409,
-                    {"detail": "the running config does not support context switching"},
-                )
-                return
             value = payload.get("context_tokens")
-            if type(value) is not int or value not in profiles:
+            if (
+                configs
+                and not capabilities["context"]
+                and (not capabilities["sessions"] or value != state[0])
+            ):
+                self._json(409, {"detail": "the running config does not support context switching"})
+                return
+            session_only = bool(configs) and not capabilities["context"] and value == state[0]
+            if type(value) is not int or (value not in profiles and not session_only):
                 self._json(422, {"detail": "unsupported context profile"})
                 return
             sessions = payload.get("sessions")
@@ -531,7 +567,11 @@ def create_handler(
                 # protocol: retain the running count (or configured default).
                 sessions = state[1] or session_profiles[0]
             with cache_lock:
-                refused = type(sessions) is int and model.verdict(value, sessions) == "refused"
+                refused = (
+                    (not configs or capabilities["context"])
+                    and type(sessions) is int
+                    and model.verdict(value, sessions) == "refused"
+                )
             if session_profiles and refused:
                 what = "1 session does" if sessions == 1 else f"{sessions} sessions do"
                 detail = what.replace(" do", f" at {label(value)} do", 1)

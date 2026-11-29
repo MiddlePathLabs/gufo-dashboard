@@ -73,6 +73,9 @@ test("dual-model setup shows all traffic by default and preserves a chosen filte
   assert.equal(modelSel.value, "inkling");
 });
 
+const operationsSource = appScript.slice(appScript.indexOf('  function scopedFlights'), appScript.indexOf('  function renderStatus'));
+const operations = runInNewContext(operationsSource + '\n({scopedFlights, flightSummary, backendHealth})');
+
 const renderConfigSource = appScript.slice(appScript.indexOf("  function renderConfigControls(info)"), appScript.indexOf("  function renderContextControls()"));
 test("config controls follow capabilities instead of config order", () => {
   const elements = new Map();
@@ -106,7 +109,7 @@ test("session_control false hides session controls and does not request a sessio
   const info = {available: true, context_tokens: 4096, profiles: [4096, 8192], sessions: 1, session_profiles: [1, 2], session_control: false};
   const state = {contextInfo: info, status: {online: true, context_length:4096}, contextChoice:4096, sessionsChoice:2};
   const render = runInNewContext(renderContextSource + "\nrenderContextControls", {
-    $:get, state, isNum:Number.isFinite, renderConfigControls:()=>true,
+    $:get, state, isNum:Number.isFinite, renderConfigControls:()=>true, backendHealth: operations.backendHealth,
     contextLabel:String, contextOption:String, sessionsLabel:String,
     sessionsFor:()=>2, fitVerdict:()=>"fits", fitSuffix:{fits:""}, fitNote:()=>"fits",
     Option:function(label,value){this.label=label;this.value=value;},
@@ -115,9 +118,230 @@ test("session_control false hides session controls and does not request a sessio
   assert.equal(get("sessions-wrap").hidden,true);
   assert.equal(get("context-fit").hidden,true);
   assert.equal(get("context-apply").disabled,true);
+  info.model_sessions = {inkling: 8, qwen: 4};
+  info.model_contexts = {inkling: 65536, qwen: 131072};
+  render();
+  assert.match(get("config-summary").textContent, /inkling: 65536/);
+  assert.match(get("config-summary").textContent, /qwen: 131072/);
+  assert.match(get("config-summary").textContent, /inkling: 8/);
+  assert.match(get("config-summary").textContent, /qwen: 4/);
+  assert.equal(get("sessions-wrap").hidden, true);
   delete info.session_control;
   render();
   assert.equal(get("sessions-wrap").hidden,false);
   assert.equal(get("context-fit").hidden,false);
   assert.equal(get("context-apply").disabled,false);
+});
+
+const activeSource = appScript.slice(appScript.indexOf('  function activeRequestHtml(item)'), appScript.indexOf('  // Request warning preferences'));
+test('active prompts escape HTML, preserve line breaks and show truncation', () => {
+  const render = runInNewContext(activeSource + '\nactiveRequestHtml', {
+    esc: (s) => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'),
+    ENDPOINT_SHORT: {'/v1/chat/completions': 'chat'}, fDur: () => '12s', state: {longRequestMinutes: 5},
+  });
+  const row = render({model: 'inkling', endpoint: '/v1/chat/completions', phase: 'generating', elapsed_ms: 12000, question: '<script>unsafe</script>\nnext line', question_truncated: true});
+  assert.ok(row.includes('&lt;script&gt;unsafe&lt;/script&gt;\nnext line'));
+  assert.ok(!row.includes('<script>'));
+  assert.ok(row.includes('Prompt truncated'));
+  assert.ok(row.includes('generating'));
+  assert.ok(render({endpoint: '/completion'}).includes('Prompt text is unavailable'));
+});
+
+test('dual-model context and session selections stay editable while both engines are active', () => {
+  const elements = new Map();
+  const get = (id) => {
+    if (!elements.has(id)) elements.set(id, { dataset: {}, replaceChildren() {} });
+    return elements.get(id);
+  };
+  const info = {available: true, context_tokens: 131072, profiles: [65536, 131072], sessions: 4, session_profiles: [1, 4], context_control: true, session_control: true};
+  const state = {contextInfo: info, status: {online: true, per_model: {qwen: {online: true, context_length: 131072}, inkling: {online: true, context_length: 131072}}}, contextChoice: 65536, sessionsChoice: 1};
+  const render = runInNewContext(renderContextSource + '\nrenderContextControls', {
+    $:get, state, isNum:Number.isFinite, renderConfigControls:()=>true, backendHealth: operations.backendHealth,
+    contextLabel:String, contextOption:String, sessionsLabel:String,
+    sessionsFor:()=>1, fitVerdict:()=> 'unknown', fitSuffix:{unknown:''}, fitNote:()=> 'Not measured',
+    Option:function(label,value){this.label=label;this.value=value;},
+  });
+  render();
+  assert.equal(get('context-select').value, '65536');
+  assert.equal(get('sessions-select').value, '1');
+  assert.equal(get('context-apply').disabled, false);
+  assert.match(get('context-current').textContent, /active/);
+  state.status.per_model.inkling.context_length = 65536;
+  render();
+  assert.match(get('context-current').textContent, /loading/);
+});
+
+// Keep the fixed operational fixture in this tracked test so packaging cannot omit it.
+const liveFixture = {
+  "config": {
+    "config": "dual",
+    "configs": [
+      {
+        "name": "dual",
+        "models": [
+          "qwen",
+          "inkling"
+        ]
+      }
+    ]
+  },
+  "status": {
+    "online": true,
+    "backends": [
+      {
+        "id": "1",
+        "model": "flash",
+        "online": false
+      },
+      {
+        "id": "2",
+        "model": "qwen",
+        "online": true
+      },
+      {
+        "id": "3",
+        "model": "inkling",
+        "online": false
+      }
+    ],
+    "in_flight": {
+      "items": [
+        {
+          "id": 1,
+          "model": "qwen",
+          "phase": "generating",
+          "elapsed_ms": 12000
+        },
+        {
+          "id": 2,
+          "model": "inkling",
+          "phase": "waiting",
+          "elapsed_ms": 600000
+        },
+        {
+          "id": 3,
+          "model": "inkling",
+          "phase": "waiting",
+          "elapsed_ms": 30000
+        }
+      ]
+    }
+  },
+  "expected": {
+    "total": 3,
+    "oldest_ms": 600000,
+    "long_running": 1,
+    "qwen_count": 1,
+    "qwen_oldest_ms": 12000,
+    "ready": 1,
+    "expected_backends": 2
+  }
+};
+test('live operations uses the same model scope for count, age and long-running requests', () => {
+  const {status, expected} = liveFixture;
+  const all = operations.flightSummary(operations.scopedFlights(status, ''), 5);
+  assert.equal(all.count, expected.total);
+  assert.equal(all.oldest, expected.oldest_ms);
+  assert.equal(all.longRunning, expected.long_running);
+  const qwen = operations.flightSummary(operations.scopedFlights(status, 'qwen'), 5);
+  assert.equal(qwen.count, expected.qwen_count);
+  assert.equal(qwen.oldest, expected.qwen_oldest_ms);
+  assert.equal(qwen.longRunning, 0);
+  const missing = operations.flightSummary(operations.scopedFlights(status, 'missing'), 5);
+  assert.equal(missing.count, 0);
+  assert.equal(missing.oldest, null);
+  assert.equal(operations.flightSummary([{elapsed_ms:300000}],5).longRunning,1);
+  assert.equal(operations.flightSummary([{elapsed_ms:299999}],5).longRunning,0);
+});
+
+test('availability distinguishes a partial outage from a standby backend and recovers', () => {
+  const {status, config, expected} = structuredClone(liveFixture);
+  const partial = operations.backendHealth(status, config);
+  assert.equal(partial.status, 'degraded');
+  assert.equal(partial.ready, expected.ready);
+  assert.equal(partial.total, expected.expected_backends);
+  assert.equal(partial.rows[0].standby, true);
+  status.backends[2].online = true;
+  assert.equal(operations.backendHealth(status, config).status, 'online');
+  status.backends[1].online = false;
+  status.backends[2].online = false;
+  assert.equal(operations.backendHealth(status, config).status, 'offline');
+  assert.equal(operations.backendHealth(status, {...config, switching:true}).status, 'switching');
+  status.backends = status.backends.slice(0,2);
+  assert.ok(operations.backendHealth(status, config).rows.some((row)=>row.model==='inkling' && !row.online));
+  assert.equal(operations.backendHealth({online:false, backends:[{online:null}]}, null).status, 'checking');
+});
+
+
+test('session-only UI uses the real config renderer and rejects an unknown running context', () => {
+  const elements = new Map();
+  const get = (id) => {
+    if (!elements.has(id)) elements.set(id, {dataset:{}, replaceChildren(){}});
+    return elements.get(id);
+  };
+  const info = {available:true, config:'dual', configs:[{name:'dual',label:'Dual'}], context_tokens:100000, context_control:false, session_control:true, sessions:1, session_profiles:[1,4], profiles:[65536,131072]};
+  const state = {contextInfo:info, contextChoice:null, sessionsChoice:4, status:{online:true}, contextRequesting:false};
+  const render = runInNewContext(renderConfigSource + renderContextSource + '\nrenderContextControls', {
+    $:get, state, isNum:Number.isFinite, backendHealth:operations.backendHealth,
+    contextLabel:String, contextOption:String, sessionsLabel:String,
+    sessionsFor:()=>4, fitVerdict:()=> 'unknown', fitSuffix:{unknown:''}, fitNote:()=>'',
+    Option:function(label,value){this.label=label;this.value=value;},
+  });
+  render();
+  assert.equal(get('context-select-wrap').hidden,true);
+  assert.equal(get('context-block').hidden,false);
+  assert.equal(get('sessions-wrap').hidden,false);
+  assert.equal(get('context-apply').disabled,false);
+  info.context_tokens = null;
+  render();
+  assert.equal(get('context-apply').disabled,true);
+  info.switching = true;
+  render();
+  assert.equal(get('config-notice').hidden,false);
+  state.contextInfo = {available:false};
+  render();
+  assert.equal(get('config-notice').hidden,true);
+  assert.equal(get('config-notice').textContent,'');
+});
+
+test('unavailable prompt copy reflects capture state and Unicode previews preserve characters', () => {
+  const state = {longRequestMinutes:5, status:{content_capture:{enabled:true}}};
+  const render = runInNewContext(activeSource + '\nactiveRequestHtml', {
+    state, esc:String, ENDPOINT_SHORT:{}, fDur:()=> '1s',
+  });
+  const row = render({question:'x'.repeat(159)+'😀z',elapsed_ms:1000});
+  const preview = row.match(/class="active-prompt-preview">([^<]*)</)[1];
+  assert.equal(preview, 'x'.repeat(159)+'😀…');
+  assert.ok(!render({}).includes('Enable content capture'));
+  state.status.content_capture.enabled = false;
+  assert.ok(render({}).includes('Enable content capture'));
+});
+
+test('stale status cannot repaint the unreachable header', () => {
+  const elements = new Map();
+  const get = (id) => {
+    if (!elements.has(id)) elements.set(id, {textContent:'dashboard unreachable'});
+    return elements.get(id);
+  };
+  const state = {refreshErrors:new Set(['/api/status'])};
+  const render = runInNewContext(operationsSource + '\nrenderAvailability', {$:get,state});
+  render({online:true});
+  assert.equal(get('status-text').textContent,'dashboard unreachable');
+  state.refreshErrors.clear();
+  render({online:true});
+  assert.equal(get('status-text').textContent,'online');
+});
+
+test('context refresh neither fetches model listings nor repaints stale availability', async () => {
+  let renders = 0;
+  const state = {status:{online:true},contextError:''};
+  const source = appScript.slice(appScript.indexOf('  async function refreshContext()'), appScript.indexOf('  let requestedConfig'));
+  const refresh = runInNewContext(source+'\nrefreshContext', {
+    state, api:async()=>({available:false}), renderContextControls:()=>renders++,
+    fetch:()=>{throw new Error('unnecessary model listing fetch');},
+    renderAvailability:()=>{throw new Error('stale header repaint');},
+  });
+  await refresh();
+  assert.equal(renders,1);
+  assert.equal(state.contextInfo.available,false);
 });

@@ -31,6 +31,12 @@ identifiers are anonymized; these figures illustrate the interface, not a benchm
 - Separates current engine and host readings from historical request analysis.
   The Live operations view shows Gufo-wide processing and queue counts, Linux
   CPU and RAM, and AMD GPU utilization, VRAM, and GTT when sysfs exposes them.
+  Active requests lead the view, oldest first, with prompt previews when capture
+  is enabled. A configurable elapsed-time threshold (five minutes by default)
+  flags long-running requests, including queue time; it does not diagnose a
+  stalled model. Configuration controls expand from a compact current-settings
+  summary. Backend availability shows partial outages and, when the controller
+  lists expected model IDs, distinguishes standby servers.
   A short test prompt can be sent through the proxy and inspected in Activity.
   When the projection listener is configured, the test form offers plain and
   projected modes. It sends an explicit `projection` value on the current port,
@@ -137,10 +143,17 @@ GUFO_EXTRA_BACKENDS=http://127.0.0.1:8083,http://127.0.0.1:8084
 Use HTTP(S) base URLs without `/v1`. Each backend advertises its model IDs through
 `/v1/models`; the dashboard merges these listings and selects the backend using
 the request's JSON `model` field, including endpoints that do not produce stats.
-Client credentials and unrecorded request bodies pass through unchanged. Missing
-or unknown models, non-JSON bodies, and WebSocket connections use the primary
+Client credentials and unrecorded request bodies pass through unchanged. Requests without a model, non-JSON bodies, and WebSocket connections use the primary
 backend: the first configured backend whose model listing responds. Give models
 unique IDs; if several backends advertise the same ID, the first one wins.
+Model IDs extracted from inspectable JSON request bodies, or from model-detail
+paths, never fall back to another server: a previously advertised
+model whose listing disappears returns `503 model_unavailable`; an unknown ID
+returns `404 model_not_found`. Successful discovery restores routing automatically.
+Discovery history is held in memory; a model absent since dashboard startup is
+unknown until first advertised. Bodies over `MAX_INSPECT_BODY_BYTES`, non-JSON
+bodies, and requests without an extractable model ID use the primary backend;
+the dashboard cannot validate their intended model.
 
 The dashboard polls all backends for counters and live processing/queue counts.
 When several models are serving, request analysis defaults to **All models**.
@@ -243,8 +256,10 @@ Select an **Activity** request and open **Content** to view the latest user
 message and generated answer. Each selection starts on Metrics; text appears
 only when you open Content. **With content** filters requests with retained text;
 **Incomplete** filters partial or truncated captures. Lifecycle events remain
-visible in both filters. Content becomes available after the request ends,
-including when a streamed answer is interrupted.
+visible in both filters. While a request is in flight, Activity and Live operations show its latest user
+prompt with an expandable preview when capture is enabled. Completed content
+becomes available in the Content view after the request ends, including when a
+streamed answer is interrupted.
 
 Capture stores the latest user message and visible answer (first completion
 choice). It excludes images, attachments, tool payloads, separate reasoning

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 import time
@@ -13,6 +14,7 @@ import httpx
 import pytest
 
 from app import extract
+from app.backends import Backends, ModelRoutingError
 from scripts.context_controller import create_handler, list_configs
 
 from .conftest import make_dash, make_projection_dash
@@ -87,17 +89,53 @@ def test_requests_route_by_model_and_listing_merges(tmp_path: Path) -> None:
             assert set(filters["models"]) == {"qwen", "inkling"}
             assert _chat(c, "inkling")["server"] == "inkling"
             assert _chat(c, "qwen")["server"] == "qwen"
-            # Unknown model: the primary, the first backend that answers.
-            assert _chat(c, "nope")["server"] == "qwen"
+            # Explicit model IDs must never silently fall back to another model.
+            rejected = c.post("/v1/chat/completions", json={"model": "nope", "messages": []})
+            assert rejected.status_code == 404
+            assert rejected.json()["error"]["code"] == "model_not_found"
+            assert rejected.json()["error"]["type"] == "invalid_request_error"
+            assert c.post("/v1/embeddings", json={"model": "nope"}).status_code == 404
+            assert c.get("/v1/models/nope").status_code == 404
             assert _chat(c, "inkling")["projection"] is False
         port = dash.settings.projection_port
         with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=30) as p:
             ids = [m["id"] for m in p.get("/v1/models").json()["data"]]
             assert ids == ["qwen-projection", "inkling-projection"]
+            detail_error = p.get("/v1/models/nope-projection")
+            assert detail_error.status_code == 404
+            assert detail_error.json()["error"]["type"] == "invalid_request_error"
+            assert (
+                p.post(
+                    "/v1/chat/completions", json={"model": "nope-projection", "messages": []}
+                ).status_code
+                == 404
+            )
             steered = _chat(p, "inkling-projection")
             assert steered["server"] == "inkling"
             assert steered["model"] == "inkling"
             assert steered["projection"] is True
+            # Simulate the registry dropping an overloaded Inkling listing.
+            # Polling is disabled in this fixture, so the snapshot stays fixed.
+            registry = dash.ctx.proxy.backends
+            assert registry is not None
+            registry.routes.pop("inkling")
+            with dash.client() as plain:
+                unavailable = plain.post(
+                    "/v1/chat/completions", json={"model": "inkling", "messages": []}
+                )
+                assert unavailable.status_code == 503
+                assert unavailable.json()["error"]["code"] == "model_unavailable"
+                assert unavailable.json()["error"]["type"] == "upstream_error"
+            projected = p.post(
+                "/v1/chat/completions", json={"model": "inkling-projection", "messages": []}
+            )
+            assert projected.status_code == 503
+            assert projected.json()["error"]["code"] == "model_unavailable"
+            assert p.get("/v1/models/inkling-projection").status_code == 503
+            rows = dash.wait_rows(8)
+            assert sum(row["error_code"] == "model_unavailable" for row in rows) == 2
+            registry.routes["inkling"] = url_b
+            assert _chat(p, "inkling-projection")["server"] == "inkling"
     finally:
         dash.server.stop()
         a.shutdown()
@@ -254,6 +292,89 @@ def test_uninspectable_bodies_pass_through_without_a_dashboard_500(
                 == 200
             )
             assert received[-1] == binary
+    finally:
+        dash.server.stop()
+        a.shutdown()
+        a.server_close()
+        b.shutdown()
+        b.server_close()
+
+
+def test_model_disappearance_never_routes_to_another_backend() -> None:
+    unavailable: set[str] = set()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        model = request.url.host
+        if model in unavailable:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"data": [{"id": model}]})
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            backends = Backends(("http://qwen", "http://inkling"), client)
+            await backends.refresh()
+            assert backends.route("inkling") == "http://inkling"
+            unavailable.add("inkling")
+            await backends.refresh()
+            assert backends.primary() == "http://qwen"
+            with pytest.raises(ModelRoutingError) as rejected:
+                backends.route("inkling")
+            assert rejected.value.status == 503
+            assert rejected.value.code == "model_unavailable"
+            with pytest.raises(ModelRoutingError) as unknown:
+                backends.route("never-seen")
+            assert unknown.value.status == 404
+            assert backends.route(None) == "http://qwen"
+            unavailable.clear()
+            await backends.refresh()
+            assert backends.route("inkling") == "http://inkling"
+            # A backend advertising a different model must not receive its old model's traffic.
+            backends.routes.pop("inkling")
+            with pytest.raises(ModelRoutingError):
+                backends.route("inkling")
+
+    asyncio.run(run())
+
+
+def test_models_serving_filter_tracks_readiness_with_poller_enabled(tmp_path: Path) -> None:
+    unavailable = threading.Event()
+
+    class ReadinessModel(_Model):
+        model = "inkling"
+
+        def do_GET(self) -> None:
+            if self.path == "/ready" and unavailable.is_set():
+                self.send_response(503)
+                self.end_headers()
+                self.wfile.write(b'{"status":"loading"}')
+                return
+            super().do_GET()
+
+    a, url_a = _model_server("qwen")
+    b = ThreadingHTTPServer(("127.0.0.1", 0), ReadinessModel)
+    threading.Thread(target=b.serve_forever, daemon=True).start()
+    url_b = f"http://127.0.0.1:{b.server_address[1]}"
+    dash = make_dash(tmp_path, url_a, gufo_extra_backends=(url_b,), enable_poller=True)
+    try:
+        with dash.client() as client:
+
+            def wait_serving(expected: set[str]) -> dict[str, Any]:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    data = client.get("/api/models").json()
+                    if set(data["serving"]) == expected:
+                        return data
+                    time.sleep(0.02)
+                raise AssertionError(f"serving models did not become {expected}")
+
+            wait_serving({"qwen", "inkling"})
+            unavailable.set()
+            data = wait_serving({"qwen"})
+            assert "inkling" in data["models"]
+            # The registry still lists Inkling; readiness alone excludes it.
+            assert "inkling" in dash.ctx.proxy.backends.routes
+            unavailable.clear()
+            wait_serving({"qwen", "inkling"})
     finally:
         dash.server.stop()
         a.shutdown()

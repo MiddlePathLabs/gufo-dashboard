@@ -4,8 +4,9 @@ Gufo serves one LLM per process. A configuration that keeps two models
 resident runs two servers; ``GUFO_BASE_URL`` and ``GUFO_EXTRA_BACKENDS`` list
 every server the dashboard may forward to, in priority order. The registry polls each one's
 ``/v1/models`` and routes a request naming a model to the server that serves
-it. Requests without a known model go to the primary: the first server that
-answered, else the first listed. Each configured server is polled independently
+it. Requests without a model go to the primary: the first server that
+answered, else the first listed. Explicit unknown or unavailable models are
+rejected; they never fall back to another server. Each configured server is polled independently
 for readiness and metrics.
 
 With one backend (the default, ``GUFO_BASE_URL`` alone) nothing is polled and
@@ -25,6 +26,19 @@ import httpx
 log = logging.getLogger("gufo_dashboard.backends")
 
 
+class ModelRoutingError(Exception):
+    """An explicit model cannot be routed without substituting another model."""
+
+    def __init__(self, known: bool) -> None:
+        self.status = 503 if known else 404
+        self.code = "model_unavailable" if known else "model_not_found"
+        super().__init__(
+            "The requested model is temporarily unavailable."
+            if known
+            else "The requested model is not advertised by any configured backend."
+        )
+
+
 class Backends:
     def __init__(
         self,
@@ -41,6 +55,7 @@ class Backends:
         self.headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         # model id -> backend url, and each online backend's /v1/models items
         self.routes: dict[str, str] = {}
+        self.known_models: set[str] = set()
         self.listings: dict[str, list[dict[str, Any]]] = {}
         self.online: tuple[str, ...] = ()
         self._task: asyncio.Task[None] | None = None
@@ -53,8 +68,10 @@ class Backends:
         return self.online[0] if self.online else self.urls[0]
 
     def route(self, model: str | None) -> str:
-        if model is not None and (url := self.routes.get(model)) is not None:
-            return url
+        if model is not None and self.multi:
+            if (url := self.routes.get(model)) is not None:
+                return url
+            raise ModelRoutingError(model in self.known_models)
         return self.primary()
 
     def context_lengths(self) -> dict[str, int]:
@@ -103,6 +120,7 @@ class Backends:
             listings[url] = items
             for item in items:
                 routes.setdefault(item["id"], url)
+        self.known_models.update(routes)
         self.routes, self.listings, self.online = routes, listings, tuple(online)
 
     def start(self) -> None:

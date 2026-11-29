@@ -18,7 +18,7 @@ from starlette.requests import Request
 from starlette.types import Receive, Scope, Send
 
 from . import extract
-from .backends import Backends
+from .backends import Backends, ModelRoutingError
 from .content import ContentCapture
 from .db import StatsWriter, now_ms
 from .sse import SSEParser, parse_remainder
@@ -76,6 +76,9 @@ class InFlight:
     started_at_ms: int
     phase: str = "waiting"
     prompt_progress: dict[str, int] | None = None
+    id: int = 0
+    question: str | None = None
+    question_truncated: bool = False
 
 
 class InFlightTracker:
@@ -85,6 +88,7 @@ class InFlightTracker:
 
     def add(self, item: InFlight) -> int:
         key = next(self._ids)
+        item.id = key
         self._items[key] = item
         return key
 
@@ -99,6 +103,11 @@ class InFlightTracker:
 
     def remove(self, key: int) -> None:
         self._items.pop(key, None)
+
+    def clear_content(self) -> None:
+        for item in self._items.values():
+            item.question = None
+            item.question_truncated = False
 
     def __len__(self) -> int:
         return len(self._items)
@@ -287,17 +296,52 @@ class Proxy:
             extra_drop=("host", "content-length", "accept-encoding"),
         )
         req_headers.append(("accept-encoding", "identity"))
-        url = httpx.URL(
-            self._base_for(path, info, projection_port, forward_body) + path,
-            query=request.url.query.encode("latin-1"),
-        )
+        try:
+            base = self._base_for(path, info, projection_port, forward_body)
+        except ModelRoutingError as exc:
+            if info is not None:
+                self._record(
+                    {"error_code": exc.code},
+                    path=path,
+                    info=info,
+                    status=exc.status,
+                    request_id=None,
+                    started=started,
+                    t0=t0,
+                    ttfb=None,
+                    first_token=None,
+                    cancelled=False,
+                    content=capture.record(complete=False, failed=True) if capture else None,
+                    generation=generation,
+                )
+            scope.setdefault("state", {})["gufo_log"] = {"status": exc.status, "route": path}
+            await _send_simple(
+                send,
+                *json_error(
+                    exc.status,
+                    str(exc),
+                    exc.code,
+                    "invalid_request_error" if exc.status == 404 else "upstream_error",
+                ),
+            )
+            return
+        url = httpx.URL(base + path, query=request.url.query.encode("latin-1"))
         upstream_req = self.client.build_request(
             request.method, url, headers=req_headers, content=forward_body
         )
 
         flight_key = None
         if info is not None:
-            flight_key = self.inflight.add(InFlight(path, info.model, info.is_streaming, started))
+            flight_key = self.inflight.add(
+                InFlight(
+                    path,
+                    info.model,
+                    info.is_streaming,
+                    started,
+                    question=capture.question.text() if capture else None,
+                    question_truncated=capture.question.truncated if capture else False,
+                )
+            )
 
         try:
             resp = await self.client.send(upstream_req, stream=True)
@@ -357,7 +401,23 @@ class Proxy:
             served = extract.strip_model_suffix(path[len("/v1/models/") :], self.model_suffix)
             path = "/v1/models/" + served
             if self.backends is not None:
-                base = self.backends.route(served)
+                try:
+                    base = self.backends.route(served)
+                except ModelRoutingError as exc:
+                    scope.setdefault("state", {})["gufo_log"] = {
+                        "status": exc.status,
+                        "route": path,
+                    }
+                    await _send_simple(
+                        send,
+                        *json_error(
+                            exc.status,
+                            str(exc),
+                            exc.code,
+                            "invalid_request_error" if exc.status == 404 else "upstream_error",
+                        ),
+                    )
+                    return
         elif self.backends is not None:
             await self._merged_models(scope, send, self.model_suffix)
             return
@@ -404,7 +464,7 @@ class Proxy:
         # Completions aliases are normalized there. Inspect unrecorded objects here;
         # binary uploads and recorded parse failures stay on the primary.
         if (
-            info is None
+            model is None
             and body
             and len(body) <= self.max_inspect
             and re.match(rb"[ \t\r\n]*\{", body)

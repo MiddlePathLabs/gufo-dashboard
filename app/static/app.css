@@ -517,3 +517,69 @@ dialog p { margin: 0 0 16px; color: var(--muted); }
 #feed-filter { flex-wrap: wrap; max-width: 100%; }
 #detail-tabs { flex-shrink: 0; }
 .perf-legend [data-cell="idle"] { box-shadow: inset 0 0 0 1px var(--border-strong); }
+
+/* Live operations: align settings and contain long model names and prompts. */
+.live-panel { min-width: 0; }
+.engine-readings + .engine-readings { border-top: 1px solid var(--border); }
+.engine-model { margin: 0; padding: 12px var(--pad) 0; font-size: var(--fs-small); font-weight: 600; overflow-wrap: anywhere; }
+.context-head { flex-wrap: wrap; }
+.context-options .select { flex: 1 1 150px; min-width: 0; align-items: stretch; flex-direction: column; }
+.context-options select { width: 100%; min-width: 0; max-width: 100%; }
+.context-options .btn { flex-shrink: 0; }
+.context-controls > div + div { border-top: 1px solid var(--border); margin-top: 12px; padding-top: 12px; }
+.context-controls .note { overflow-wrap: anywhere; }
+.active-request { padding: 8px 0; border-bottom: 1px solid var(--border); }
+.live-active > [data-flight-id]:last-child .active-request { border-bottom: 0; }
+.active-request .active-row { border: 0; padding: 0 0 6px; }
+.active-row > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.active-row > span:last-child { flex-shrink: 0; }
+.active-prompt { font-size: var(--fs-small); }
+.active-prompt summary { cursor: pointer; overflow-wrap: anywhere; white-space: pre-wrap; }
+.active-prompt p { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; margin: 8px 0; }
+.active-prompt-note { font-size: var(--fs-small); color: var(--muted); margin: 0; }
+.activity-active { border-bottom: 1px solid var(--border); }
+@media (max-width: 600px) {
+  .active-row { flex-direction: column; gap: 4px; }
+  .active-row span:last-child { text-align: left; }
+}
+
+.live-grid { grid-template-areas: "requests engine" "test host"; }
+.engine-panel { grid-area: engine; }
+.host-panel { grid-area: host; }
+.live-requests { grid-area: requests; }
+.test-panel { grid-area: test; }
+.active-prompt-label { display: none; }
+.active-prompt[open] .active-prompt-preview { display: none; }
+.active-prompt[open] .active-prompt-label { display: inline; }
+@media (max-width: 900px) {
+  .live-grid { grid-template-areas: "requests" "engine" "host" "test"; }
+}
+
+/* Operations lead with requests; configuration stays available without taking over. */
+.live-active { max-height: 380px; }
+.request-overview { display: flex; flex-wrap: wrap; gap: 12px 24px; padding: 12px var(--pad) 4px; font-size: var(--fs-small); color: var(--muted); }
+.request-overview strong { color: var(--text-strong); font-size: 20px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.request-overview .warn strong { color: var(--warn); }
+.request-threshold { display: flex; align-items: center; gap: 8px; padding: 8px var(--pad); font-size: var(--fs-small); color: var(--muted); }
+.request-threshold select { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius); padding: 4px 8px; font: inherit; }
+.request-long .long-running-label { color: var(--warn); font-weight: 600; }
+.backend-status { padding: 4px var(--pad); }
+.backend-row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 6px 0; font-size: var(--fs-small); }
+.backend-row > span { min-width: 0; overflow-wrap: anywhere; }
+.backend-row strong { font-weight: 500; color: var(--muted); flex-shrink: 0; }
+.backend-unavailable strong { color: var(--warn); }
+.context-controls { padding: 0 var(--pad); }
+.context-controls > summary { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; cursor: pointer; padding: 12px 0; font-size: var(--fs-small); }
+.context-controls > summary::before { content: "▸"; color: var(--muted); }
+.context-controls[open] > summary::before { content: "▾"; }
+.context-controls > summary > span:first-child { font-weight: 600; }
+#config-summary { margin-left: auto; text-align: right; overflow-wrap: anywhere; }
+.configuration-fields { padding-bottom: 4px; }
+.context-controls > div + div { margin: 0; padding: 0; border: 0; }
+.configuration-fields > div + div { border-top: 1px solid var(--border); padding-top: 12px; margin-top: 12px; }
+@media (max-width: 900px) {
+  .live-grid { grid-template-areas: "requests" "engine" "host" "test"; }
+}
+@media (min-width: 1800px) {
+  .live-grid { grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1fr); grid-template-areas: "requests engine host" "test engine host"; }
+}

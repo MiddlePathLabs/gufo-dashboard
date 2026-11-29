@@ -19,6 +19,7 @@ from scripts.context_controller import (
     current_capabilities,
     current_context,
     current_state,
+    list_configs,
     parse_profiles,
     parse_session_profiles,
     read_memory,
@@ -607,3 +608,139 @@ def test_memory_snapshot_and_config_reset_are_serialized(
     assert results == [200, 200]
     assert not reset_during_read.is_set()
     assert model.namespace == "beta"
+
+
+@pytest.mark.parametrize("running_context", [131072, 100000])
+def test_session_only_config_keeps_context_and_hides_other_memory(
+    tmp_path: Path, running_context: int
+) -> None:
+    state = tmp_path / "state"
+    state.write_text(f"{running_context} 1")
+    driver = tmp_path / "driver"
+    driver.write_text(
+        "#!/usr/bin/env python3\nimport pathlib,sys\n"
+        f"state=pathlib.Path({str(state)!r})\n"
+        "a=sys.argv[1]\n"
+        "if a=='config': print('dual')\n"
+        "elif a=='capabilities': print('{\"context\":false,\"sessions\":true}')\n"
+        "elif a=='state': print(state.read_text())\n"
+        "elif a=='switch': state.write_text(sys.argv[2]+' '+sys.argv[3])\n"
+        "elif a=='memory': state.with_name('memory-called').touch()\n"
+        f"if a=='memory': print({json.dumps(_loaded(131072, 1, 999, 1000))!r})\n"
+    )
+    driver.chmod(0o755)
+    memory = MemoryModel()
+    memory.select_namespace("flash")
+    memory.ingest(_loaded(131072, 1, 100, 100))
+    memory.refused.add((running_context, 4))
+    server, thread = _serve(
+        driver,
+        profiles=(65536, 131072),
+        session_profiles=(1, 4),
+        state_ttl=0,
+        memory=memory,
+        configs=({"name": "dual", "label": "Dual"},),
+    )
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{server.server_port}") as client:
+            body = client.get("/state").json()
+            assert body["context_control"] is False and body["session_control"] is True
+            assert "fit" not in body and "memory" not in body
+            assert memory.namespace == "flash"
+            assert memory.capacity == 100
+            assert not state.with_name("memory-called").exists()
+            assert (
+                client.post("/switch", json={"context_tokens": 65536, "sessions": 4}).status_code
+                == 409
+            )
+            assert (
+                client.post(
+                    "/switch", json={"context_tokens": running_context, "sessions": 4}
+                ).status_code
+                == 202
+            )
+            assert _wait_idle(client)["sessions"] == 4
+            assert memory.namespace == "flash"
+            assert (running_context, 4) in memory.refused
+            assert not state.with_name("memory-called").exists()
+            state.write_text("")
+            stopped = client.get("/state").json()
+            assert stopped["context_tokens"] is None
+            assert stopped["session_control"] is False
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+def test_config_listing_preserves_optional_expected_models(tmp_path: Path) -> None:
+    driver = tmp_path / "driver"
+    driver.write_text(
+        "#!/usr/bin/env python3\n"
+        "print('dual\\tDual models\\tqwen,inkling')\n"
+        "print('legacy\\tLegacy')\n"
+        "print('invalid\\tInvalid\\tunsafe model')\n"
+    )
+    driver.chmod(0o755)
+    configs = list_configs(driver)
+    assert configs[0] == {"name": "dual", "label": "Dual models", "models": ["qwen", "inkling"]}
+    assert configs[1] == {"name": "legacy", "label": "Legacy"}
+    assert configs[2] == {"name": "invalid", "label": "Invalid"}
+
+
+def test_per_model_session_counts_are_reported_without_shared_control(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.write_text("131072 4")
+    driver = tmp_path / "driver"
+    counts = {"qwen": 4, "inkling": 8}
+    capabilities = json.dumps({"context": True, "sessions": False, "model_sessions": counts})
+    driver.write_text(
+        "#!/usr/bin/env python3\nimport pathlib,sys\n"
+        f"state=pathlib.Path({str(state)!r})\n"
+        "action=sys.argv[1]\n"
+        "if action=='config': print('dual')\n"
+        f"elif action=='capabilities': print({capabilities!r})\n"
+        "elif action=='state': print(state.read_text())\n"
+        "elif action=='switch': state.write_text(sys.argv[2]+' '+sys.argv[3])\n"
+        "elif action=='memory': print('{}')\n"
+    )
+    driver.chmod(0o755)
+    server, thread = _serve(
+        driver,
+        profiles=(65536, 131072),
+        session_profiles=(1, 4, 8),
+        state_ttl=0,
+        configs=({"name": "dual", "label": "Dual"},),
+    )
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{server.server_port}") as client:
+            body = client.get("/state").json()
+            assert body["model_sessions"] == counts
+            assert body["session_control"] is False
+            assert (
+                client.post("/switch", json={"context_tokens": 65536, "sessions": 8}).status_code
+                == 422
+            )
+            assert client.post("/switch", json={"context_tokens": 65536}).status_code == 202
+            assert _wait_idle(client)["model_sessions"] == counts
+            assert state.read_text() == "65536 4"
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+def test_per_model_context_capabilities_are_validated(tmp_path: Path) -> None:
+    driver = tmp_path / "driver"
+    caps = {
+        "context": False,
+        "sessions": True,
+        "model_contexts": {"qwen": 131072, "inkling": 65536},
+        "model_sessions": {"qwen": 4, "inkling": 4},
+    }
+    driver.write_text("#!/usr/bin/env python3\n" + f"print({json.dumps(caps)!r})\n")
+    driver.chmod(0o755)
+    assert current_capabilities(driver, (131072, 4)) == caps
+    caps["model_contexts"] = {"qwen": -1}
+    driver.write_text("#!/usr/bin/env python3\n" + f"print({json.dumps(caps)!r})\n")
+    assert "model_contexts" not in current_capabilities(driver, (131072, 4))

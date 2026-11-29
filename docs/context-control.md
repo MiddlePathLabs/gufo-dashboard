@@ -134,13 +134,26 @@ these driver actions:
 
 - `driver configs`: print `NAME<TAB>LABEL` per line. Names must be at most 64
   characters using letters, digits, hyphens or underscores. Order only determines
-  display order, not which config supports context switching.
+  display order, not which config supports context switching. An optional third
+  tab-separated field lists comma-separated served model IDs. These appear as
+  `models` on the config record, allowing the UI to distinguish expected models
+  from stopped standby backends when reporting partial availability. IDs must be
+  1–128 alphanumeric characters or `_.:/-`; whitespace around comma-separated
+  IDs is trimmed. If any nonempty ID is invalid, the entire `models` field is
+  omitted while the config name and label remain usable.
 - `driver config`: print the active config name, or an empty string if none is
   running.
 - `driver load NAME`: stop the current servers, load the named config, and return
   non-zero with a short stderr reason on failure.
 - `driver capabilities`: print JSON for the active config, for example
   `{"context":true,"sessions":true}`. Return false for unsupported controls.
+  An optional `model_sessions` object maps served model IDs to actual session
+  counts. For unequal per-model counts, return `"sessions":false` to hide the
+  shared session picker while displaying each actual count; context switches
+  must preserve the independent counts. Likewise, an optional `model_contexts`
+  object reports each model's context size. With unequal contexts, return
+  `"context":false` to hide the shared context picker; session-only changes
+  must preserve those context sizes.
   A legacy driver without this action keeps context control available even when
   stopped; its `state` response enables session control when a count is known.
   Explicit capabilities let a config offer controls even while its server is
@@ -155,10 +168,19 @@ actions without changing the running service. Config names automatically scope
 memory measurements; switching configs clears the previous config's estimates.
 
 `GET /state` adds `config`, `configs`, `context_control` and `session_control`.
+For context-incapable configs, `fit` and `memory` are omitted: estimates from a
+different model or an incompatible shared context must not constrain their
+session-only changes. Such changes may retain an unlisted running context;
+changing that context remains forbidden. Session-only control is unavailable
+until the driver reports a running context.
 `POST /load` with `{"config":"model-a"}` returns `202` while loading, or `200`
 with `"restarted":false` if already active. Unknown names return `422`; a load
 or switch already in progress returns `409`. Context switches on a config that
 reports `"context":false` return `409`, regardless of its position in the list.
+A config may still advertise `"sessions":true`; session-only switches must keep
+the current context value. Such configs do not reuse another model's memory-fit
+estimates. For a multi-model config, the driver applies the selected context
+and sessions to each model and restores both settings if loading fails.
 Loads and context/session switches share one lock. The dashboard forwards loads
 through `POST /api/model-config`. Leave `GUFO_CONTROL_URL` empty to hide all
 restart controls; normal proxying and statistics continue to work.

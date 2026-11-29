@@ -48,11 +48,20 @@ Interactive OpenAPI pages are disabled.
   previews. Filters apply to request rows; lifecycle events remain in the feed.
 
 With multiple backends, `/api/status.per_model` contains each ready model's
-status and live gauges. Top-level counters and processing/queue counts cover
+status and live gauges. The `backends` array also includes unavailable and
+not-yet-polled backends, with a stable configuration-order `id`, last known
+`model`, nullable `online`, `last_poll_ms`, and `last_error`. Backend URLs and
+credentials are omitted. Top-level counters and processing/queue counts cover
 ready engines; aggregate speed gauges are `null` when several engines are ready.
 Top-level `model` and `context_length` describe the primary. Unattributed-token
 estimates are unavailable in multi-backend mode. In single-backend mode,
 `per_model` is empty and the existing top-level status fields are used.
+
+`/api/status.in_flight.items` includes a transient `id`, `question`, and
+`question_truncated` for each active proxy request. Question text follows the
+content-capture setting, allowlist, and byte limit; it is null when capture is
+disabled or active text has been cleared. Items disappear on completion.
+The status response uses `Cache-Control: no-store`.
 
 `/api/status` reports the installed package version. Source-only runs without
 package metadata report `unknown (source checkout)`.

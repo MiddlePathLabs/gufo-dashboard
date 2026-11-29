@@ -175,6 +175,8 @@ class Poller:
         online = [p for p in self.backend_pollers.values() if p.online]
         primary_url = self.base_url_fn() if self.base_url_fn else self.base_url
         primary = self.backend_pollers.get(primary_url, next(iter(self.backend_pollers.values())))
+        if online and not primary.online:
+            primary = online[0]
         self.last_poll_ms = now_ms()
         self.last_error = None if online else primary.last_error
         self._set_online(bool(online), primary.model if online else None, self.last_poll_ms)
@@ -288,6 +290,18 @@ class Poller:
             "per_model": {
                 p.model: p.status() for p in self.backend_pollers.values() if p.model and p.online
             },
+            "backends": [
+                {
+                    "id": str(i),
+                    "model": backend.model,
+                    "online": backend.online,
+                    "last_poll_ms": backend.last_poll_ms,
+                    "last_error": backend.last_error,
+                }
+                for i, backend in enumerate(
+                    self.backend_pollers.values() if self.backend_pollers else (self,), start=1
+                )
+            ],
             "online": bool(self.online),
             "model": self.model,
             "context_length": self.context_lengths.get(self.model or ""),

@@ -71,8 +71,17 @@
   <section id="live-view" class="view-stack" aria-label="Live operations">
     <div class="section-heading"><h2>Current state</h2><span class="muted">Refreshes every 3 seconds</span></div>
     <div class="live-grid">
-      <section class="panel live-panel" aria-labelledby="engine-heading">
+      <section class="panel live-panel live-requests" aria-labelledby="active-heading">
+        <div class="panel-head"><h2 id="active-heading">Active proxy requests</h2><button type="button" class="help-btn" data-help="active" aria-label="About active requests">?</button></div>
+        <div class="request-overview" id="request-overview"></div>
+        <label class="request-threshold" for="long-request-minutes" title="Elapsed time includes waiting and generation. A long-running label does not diagnose a stalled model.">Flag after
+          <select id="long-request-minutes"><option value="1">1 min</option><option value="5" selected>5 min</option><option value="10">10 min</option><option value="30">30 min</option></select>
+        </label>
+        <div id="live-active" class="live-active" role="status">Waiting for status…</div>
+      </section>
+      <section class="panel live-panel engine-panel" aria-labelledby="engine-heading">
         <div class="panel-head"><h2 id="engine-heading">Engine</h2><button type="button" class="help-btn" data-help="engine" aria-label="About engine readings">?</button></div>
+        <div id="backend-status" class="backend-status" aria-label="Backend availability"></div>
         <div id="live-engine-summary" class="live-readings">
           <div><span>Processing</span><strong id="live-processing">—</strong></div>
           <div><span>Queued</span><strong id="live-queued">—</strong></div>
@@ -81,7 +90,9 @@
         </div>
         <div id="live-engines" hidden></div>
         <p class="note">Engine-wide gauges include traffic sent directly to Gufo.</p>
-        <div id="context-controls" class="context-controls" hidden>
+        <details id="context-controls" class="context-controls" hidden>
+          <summary><span>Configuration</span><span id="config-summary" class="muted">Checking…</span></summary>
+          <div class="configuration-fields">
           <div id="config-block" hidden>
             <div class="context-head"><strong>Model config</strong><span id="config-current" class="muted">Checking…</span></div>
             <div class="context-options">
@@ -91,18 +102,20 @@
             <p id="config-models" class="note"></p>
           </div>
           <div id="context-block">
-          <div class="context-head"><strong>Context size</strong><span id="context-current" class="muted">Checking…</span></div>
+          <div class="context-head"><strong id="context-heading">Context size</strong><span id="context-current" class="muted">Checking…</span></div>
           <div class="context-options">
-            <label class="select"><span>Restart with</span><select id="context-select"></select></label>
+            <label id="context-select-wrap" class="select"><span>Restart with</span><select id="context-select"></select></label>
             <label id="sessions-wrap" class="select" hidden><span>Sessions</span><select id="sessions-select"></select></label>
             <button id="context-apply" type="button" class="btn">Restart Gufo</button>
           </div>
           <p id="context-fit" class="note context-fit" hidden></p>
           </div>
           <p id="context-feedback" class="note" role="status">Switching reloads Gufo; dashboard history remains.</p>
-        </div>
+          </div>
+        </details>
+        <p id="config-notice" class="note" role="status" hidden></p>
       </section>
-      <section class="panel live-panel" aria-labelledby="host-heading">
+      <section class="panel live-panel host-panel" aria-labelledby="host-heading">
         <div class="panel-head"><h2 id="host-heading">Host &amp; GPU</h2><button type="button" class="help-btn" data-help="host" aria-label="About host readings">?</button></div>
         <div class="live-readings">
           <div><span>CPU busy</span><strong id="live-cpu">—</strong></div>
@@ -112,10 +125,6 @@
           <div><span>GTT used</span><strong id="live-gtt">—</strong></div>
         </div>
         <p class="note" id="host-note">Reading Linux host counters…</p>
-      </section>
-      <section class="panel live-panel live-requests" aria-labelledby="active-heading">
-        <div class="panel-head"><h2 id="active-heading">Active proxy requests</h2><button type="button" class="help-btn" data-help="active" aria-label="About active requests">?</button></div>
-        <div id="live-active" class="live-active" role="status">Waiting for status…</div>
       </section>
       <section class="panel live-panel test-panel" aria-labelledby="test-heading">
         <div class="panel-head"><h2 id="test-heading">Test the current model</h2><button type="button" class="help-btn" data-help="test" aria-label="About test requests">?</button></div>
@@ -272,6 +281,7 @@
         </div>
       </div>
       <div class="chart-window" id="feed-window" hidden><span id="feed-window-text"></span><button class="btn" id="feed-reset-zoom" type="button">Clear time filter</button></div>
+      <div id="activity-active" class="live-active activity-active" aria-label="Active requests" hidden></div>
       <div class="feed-head">
         <span>time</span><span id="feed-endpoint-label">endpoint</span><span class="r">tokens</span><span class="r">decode/s</span><span class="r">duration</span><span class="sr">status</span>
       </div>
