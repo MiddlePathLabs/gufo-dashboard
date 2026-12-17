@@ -17,7 +17,7 @@ import httpx
 from starlette.requests import Request
 from starlette.types import Receive, Scope, Send
 
-from . import extract
+from . import extract, lora
 from .backends import Backends, ModelRoutingError
 from .content import ContentCapture
 from .db import StatsWriter, now_ms
@@ -44,6 +44,7 @@ KNOWN_ROUTES = {
     "/metrics",
     "/slots",
     "/props",
+    "/lora-adapters",
 }
 
 
@@ -209,6 +210,11 @@ class Proxy:
         projection_model_suffix: str = "",
         force_plain_projection_off: bool = False,
         backends: Backends | None = None,
+        projection_native_models: tuple[str, ...] = (),
+        default_model: Callable[[], str | None] = lambda: None,
+        lora_aliases: tuple[lora.LoraAlias, ...] = (),
+        lora_adapters: Callable[[str], list[dict[str, Any]] | None] = lambda _url: None,
+        on_device_lost: Callable[[str], None] = lambda _url: None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.backends = backends if backends is not None and backends.multi else None
@@ -221,6 +227,14 @@ class Proxy:
         self.content_max_bytes = content_max_bytes
         self.model_suffix = projection_model_suffix
         self.force_plain_projection_off = force_plain_projection_off
+        self.native_models = frozenset(projection_native_models)
+        # The model Gufo serves for a request naming none (the primary's).
+        self.default_model = default_model
+        self.lora_aliases = {a.id: a for a in lora_aliases}
+        # The adapters a backend URL has registered, as last polled.
+        self.lora_adapters = lora_adapters
+        # Told the URL of a request that failed because the GPU context died.
+        self.on_device_lost = on_device_lost
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         request = Request(scope, receive)
@@ -236,7 +250,15 @@ class Proxy:
             and request.method == "GET"
             and (path == "/v1/models" or path.startswith("/v1/models/"))
         ):
-            await self._aliased_models(request, scope, send)
+            await self._aliased_models(request, scope, send, self.model_suffix)
+            return
+        if (
+            self.lora_aliases
+            and not projection_port
+            and request.method == "GET"
+            and (path == "/v1/models" or path[len("/v1/models/") :] in self.lora_aliases)
+        ):
+            await self._aliased_models(request, scope, send, "")
             return
         if self.backends is not None and request.method == "GET" and path == "/v1/models":
             await self._merged_models(scope, send, "")
@@ -266,6 +288,12 @@ class Proxy:
                     # with --projection-default-on: pin the field to false.
                     force_projection_off=self.force_plain_projection_off and not projection_port,
                     model_suffix=self.model_suffix if projection_port else "",
+                    native_models=self.native_models if projection_port else (),
+                    default_model=(
+                        self.default_model() if projection_port and self.native_models else None
+                    ),
+                    # Main port only: the projection port keeps its one meaning.
+                    lora_aliases=None if projection_port else self.lora_aliases,
                 )
             except Exception as exc:
                 self._extraction_error(exc)
@@ -279,6 +307,24 @@ class Proxy:
                     'Could not add "projection": true to this request body; '
                     "send a JSON object or set the field yourself.",
                     "projection_not_applied",
+                    "invalid_request_error",
+                ),
+            )
+            return
+        if (
+            not projection_port
+            and info is not None
+            and kind not in extract.LORA_SELECTABLE
+            and info.model in self.lora_aliases
+        ):
+            # Gufo ignores the field here: refuse rather than run without it.
+            await _send_simple(
+                send,
+                *json_error(
+                    400,
+                    f"{path} cannot select text adapters per request, so the model alias "
+                    "does not work here. Name the served model instead.",
+                    "lora_alias_unsupported_endpoint",
                     "invalid_request_error",
                 ),
             )
@@ -325,6 +371,8 @@ class Proxy:
                 ),
             )
             return
+        # Resolve now: the defaults in force when the request is admitted.
+        adapters = self.lora_adapters(base) if info is not None else None
         url = httpx.URL(base + path, query=request.url.query.encode("latin-1"))
         upstream_req = self.client.build_request(
             request.method, url, headers=req_headers, content=forward_body
@@ -373,6 +421,7 @@ class Proxy:
                     cancelled=False,
                     content=capture.record(complete=False, failed=True) if capture else None,
                     generation=generation,
+                    adapters=adapters,
                 )
             scope.setdefault("state", {})["gufo_log"] = {"status": status, "route": path}
             await _send_simple(send, status, headers, err_body)
@@ -381,24 +430,47 @@ class Proxy:
         exchange = _Exchange(self, resp, path, info, started, t0, flight_key)
         exchange.capture = capture
         exchange.generation = generation
+        exchange.adapters = adapters
         scope.setdefault("state", {})["gufo_log"] = {
             "status": resp.status_code,
             "request_id": extract.as_str(resp.headers.get("x-request-id")),
         }
-        await ProxiedResponse(
-            resp.status_code, exchange.response_headers(), exchange.chunks, exchange.close
-        )(scope, receive, send)
+        response_headers = exchange.response_headers()
+        if info is not None and info.native:
+            response_headers.append((b"x-gufo-dashboard-projection", b"native"))
+        await ProxiedResponse(resp.status_code, response_headers, exchange.chunks, exchange.close)(
+            scope, receive, send
+        )
 
-    async def _aliased_models(self, request: Request, scope: Scope, send: Send) -> None:
-        """Model listing on the projection port, with every id suffixed.
+    def _with_lora_aliases(self, models: list[Any]) -> list[Any]:
+        """A listing plus one entry per LoRA alias of a model in it."""
+        by_id = {m["id"]: m for m in models if isinstance(m, dict) and isinstance(m.get("id"), str)}
+        return models + [
+            {**by_id[a.model], "id": a.id}
+            for a in self.lora_aliases.values()
+            if a.model in by_id and a.id not in by_id
+        ]
 
-        Clients then list the projection port as its own model; requests
-        naming the alias are forwarded under the served id (analyze_request).
+    async def _aliased_models(
+        self, request: Request, scope: Scope, send: Send, suffix: str
+    ) -> None:
+        """Model listing with the dashboard's own ids.
+
+        On the projection port every id gets `suffix`, so clients list that
+        port as its own model. On the main port (no suffix) the LoRA aliases
+        are added. Requests naming either are forwarded under the served id
+        (analyze_request).
         """
         path = request.url.path
         base = self.base_url
+        named = None
         if path.startswith("/v1/models/"):
-            served = extract.strip_model_suffix(path[len("/v1/models/") :], self.model_suffix)
+            named = path[len("/v1/models/") :]
+            served = (
+                extract.strip_model_suffix(named, suffix)
+                if suffix
+                else self.lora_aliases[named].model
+            )
             path = "/v1/models/" + served
             if self.backends is not None:
                 try:
@@ -419,7 +491,7 @@ class Proxy:
                     )
                     return
         elif self.backends is not None:
-            await self._merged_models(scope, send, self.model_suffix)
+            await self._merged_models(scope, send, suffix)
             return
         req_headers = filter_headers(
             [(k.decode("latin-1"), v.decode("latin-1")) for k, v in request.headers.raw],
@@ -441,9 +513,22 @@ class Proxy:
                 obj = json.loads(content)
                 listing = isinstance(obj, dict) and obj.get("object") == "list"
                 models = obj.get("data") if listing else [obj]
-                for item in models if isinstance(models, list) else []:
-                    if isinstance(item, dict) and isinstance(item.get("id"), str):
-                        item["id"] += self.model_suffix
+                if not suffix:
+                    if listing and isinstance(models, list):
+                        obj["data"] = self._with_lora_aliases(models)
+                    elif named is not None and isinstance(obj, dict):
+                        obj["id"] = named
+                else:
+                    if listing and isinstance(models, list):
+                        models = [
+                            m
+                            for m in models
+                            if not isinstance(m, dict) or m.get("capability") != "rerank"
+                        ]
+                        obj["data"] = models
+                    for item in models if isinstance(models, list) else []:
+                        if isinstance(item, dict) and isinstance(item.get("id"), str):
+                            item["id"] += suffix
                 content = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
         items = filter_headers(
             list(resp.headers.multi_items()), extra_drop=("content-length", "content-encoding")
@@ -484,8 +569,11 @@ class Proxy:
         assert self.backends is not None
         listing = self.backends.merged_models()
         if suffix:
+            listing["data"] = [m for m in listing["data"] if m.get("capability") != "rerank"]
             for item in listing["data"]:
                 item["id"] += suffix
+        else:
+            listing["data"] = self._with_lora_aliases(listing["data"])
         status = 200 if listing["data"] or self.backends.online else 502
         if status == 502:
             await _send_simple(
@@ -523,15 +611,25 @@ class Proxy:
         cancelled: bool,
         content: dict[str, Any] | None = None,
         generation: int | None = None,
+        adapters: list[dict[str, Any]] | None = None,
     ) -> None:
         try:
+            # A refused request never ran, whatever it asked for.
+            lora_used, lora_source = (
+                lora.effective(info.lora, info.lora_source, adapters)
+                if status < 400
+                else (None, None)
+            )
             rec = extract.finalize_record(
                 fields,
                 endpoint=path,
                 request_model=info.model,
                 is_streaming=info.is_streaming,
                 image_count=info.image_count,
-                projection=info.projection,
+                # 2: the projection port left a native model unsteered.
+                projection=2 if info.native else info.projection,
+                lora=lora_used,
+                lora_source=lora_source,
                 http_status=status,
                 gufo_request_id=request_id,
                 started_at_ms=started,
@@ -586,6 +684,7 @@ class _Exchange:
         self.fields: dict[str, Any] = {}
         self.capture: ContentCapture | None = None
         self.generation = proxy.writer.content_generation
+        self.adapters: list[dict[str, Any]] | None = None
 
         ctype = resp.headers.get("content-type", "").lower()
         encoding = resp.headers.get("content-encoding", "identity").lower().strip()
@@ -707,6 +806,12 @@ class _Exchange:
             self.body_buf = None
         if self.upstream_failed and "error_code" not in fields:
             fields["error_code"] = "upstream_read_error"
+        if fields.get("error_code") == "device_lost":
+            self.proxy.on_device_lost(str(self.resp.request.url))
+        if fields.get("ttft_ms") is None and self.resp.status_code < 400:
+            ttft = extract.server_timing_ttft(self.resp.headers.get("server-timing"))
+            if ttft is not None:
+                fields["ttft_ms"] = ttft
         self.proxy._record(
             fields,
             path=self.path,
@@ -725,6 +830,7 @@ class _Exchange:
             if self.capture
             else None,
             generation=self.generation,
+            adapters=self.adapters,
         )
 
     def _extract_body(self, raw: bytes) -> dict[str, Any]:

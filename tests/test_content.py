@@ -13,7 +13,7 @@ import pytest
 from starlette.responses import Response
 
 from app.content import ContentCapture, TextBuffer
-from app.db import StatsWriter, init_db, now_ms
+from app.db import SCHEMA_VERSION, StatsWriter, init_db, now_ms
 
 from .conftest import FakeGufo, ServerThread, make_dash
 
@@ -224,7 +224,7 @@ def test_retention_migration_clear_and_queue_budget(tmp_path: Path) -> None:
     conn.execute("DROP TABLE request_content")
     conn.commit()
     init_db(path)
-    assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 3
+    assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == SCHEMA_VERSION
 
     async def run() -> None:
         w = StatsWriter(path, 10, 90, 7)

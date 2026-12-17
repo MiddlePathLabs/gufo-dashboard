@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+## 0.6.0 — 2026-12-17
+
+Upgrading moves the database to schema version 5 in place. Dashboard 0.5.0 cannot
+open it afterwards, so back up `data/` first if you may need to go back.
+
+- Show each Gufo session in the Engine panel: phase, prompt progress, tokens, speed
+  and context share of its current request, and totals since Gufo started
+  (`/api/sessions`). Covers traffic sent directly to Gufo; nothing is stored.
+- Cache observer: `--container auto` follows whichever Gufo server started last, so
+  a new container name no longer leaves the panel stale. Read evictions, refusals
+  and the RAM cache size from current Gufo logs, which had counted as zero, and
+  recover the budgets once the startup lines leave the log tail.
+- Record GPU context losses (`device_lost`) from readiness, failing requests and
+  Gufo's log as one Activity event each, with a notice in the Engine panel.
+- Read TTFT from the `Server-Timing` header for non-streamed Responses, Messages
+  and Completions, which had none.
+- Support Gufo's text adapters (LoRA files and steering vectors) next to the
+  projection port, which is unchanged. Requests record the adapters they ran with
+  and who chose them (schema version 5 adds two nullable columns in place; older
+  releases cannot open the database afterwards), with a `LORA` badge, detail row,
+  Activity filter, diagnostics grouping and insight tab (`/api/lora`). The Engine
+  panel shows and changes default scales, the test panel can pick an adapter, and
+  `LORA_MODEL_ALIASES` offers selections as model ids. All of it stays hidden
+  until a server reports adapters.
+- Leave requests that ran with a text adapter out of the Projection comparison.
+- Show requests the projection port passed to a natively uncensored model as
+  "Off · native in weights" in the request detail; they were labelled projected.
+- Show Gufo's native rerank metrics (requests, documents, input tokens, duration and
+  failures) live and over the selected range, from `gufo_rerank_*` (`/api/rerank`).
+  Rerank models are left out of the projection port's model aliases.
+- Add `PROJECTION_NATIVE_MODELS` for models that need no projection vector: the
+  projection port passes them through unsteered instead of failing with 400.
+- Record reasoning tokens for Chat Completions (streamed and not) from
+  `usage.completion_tokens_details.reasoning_tokens`, which Gufo now reports for
+  thinking-mode models such as Gemma 4; previously only Responses requests had them.
 - Redesign active request rows: one fixed-height line each with age, a phase pill,
   a prompt preview that skips markdown headings and JSON-format boilerplate, and a
   prefill progress bar. Long-running requests get an amber edge; the model shows once
@@ -22,7 +57,6 @@
   controls, and preserve independently configured model contexts and sessions.
 - Allow session-only changes at an unlisted running context, hide controls when
   that context is unknown, and prevent stale controller/status notices.
-
 - Route optional additional Gufo backends by JSON model ID, including unrecorded
   endpoints; retain single-backend defaults and normalize projection aliases once.
 - Collect metrics from every configured backend and show each ready engine in

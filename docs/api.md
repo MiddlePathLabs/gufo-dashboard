@@ -26,8 +26,18 @@ Interactive OpenAPI pages are disabled.
 | POST | `/api/content/clear` | Body `{"confirm":"clear"}`; clear captured text while preserving statistics |
 | GET | `/api/speculative` | `range`, `model`; per-model draft totals and acceptance |
 | GET | `/api/cache` | `range`, `model`; cache statistics and miss reasons |
+| GET | `/api/sessions` | None. Each serving engine's `model` and `sessions`, read from Gufo's `/slots` at request time: `current` (phase, prompt, cached and generated tokens, rates, context share; null when idle) and `since_start` totals (null before Gufo 0.43). `sessions` is null where unsupported. Not stored |
+| GET | `/api/lora` | `range`, `model`; for each model that ran with a text adapter, counts, rates and medians per adapter selection beside plain and projected traffic |
+| POST | `/api/lora-adapters` | Body `{"model":"served-id","adapters":[{"id":0,"scale":1}]}` naming every registered adapter; replaces the server's default scales |
+| GET | `/api/rerank` | `range`, optional `start_ms` and `end_ms`; per-reranker observed request outcomes, documents, input tokens, mean duration and cumulative latency buckets; independent of the LLM filter |
 | GET | `/api/events` | `limit`; recent lifecycle events in an `events` array |
 | POST | `/api/stats/clear` | JSON body `{"confirm":"clear"}`; deletes history and returns `{"status":"cleared"}` |
+
+`/api/status.rerankers` contains live engine-wide counters and in-flight calls
+for each online rerank service. Both dashboard ports share these readings.
+`/api/rerank` returns complete polling intervals within the requested bounds;
+counts before the first observation and across counter resets are not inferred.
+Its `all` range covers retained observations, unlike the LLM daily rollup.
 
 ## Parameters
 
@@ -42,7 +52,8 @@ Interactive OpenAPI pages are disabled.
   With explicit bounds, the time series uses retained requests in that window.
   Activity applies the same bounds to requests and lifecycle events, including during pagination.
 - `limit`: 1–500; default 100 for activity and 50 for events.
-- `filter`: `all`, `errors`, `vision`, `streaming`, `cancelled`, `content`, or
+- `filter`: `all`, `errors`, `vision`, `streaming`, `projection`,
+  `lora`, `cancelled`, `content`, or
   `partial`. `content` selects requests with retained question or answer text;
   `partial` selects those with partial or truncated text. Neither includes text
   previews. Filters apply to request rows; lifecycle events remain in the feed.
@@ -251,3 +262,15 @@ unconfigured features are unavailable rather than zero. Event rows contain only
 `prompt_progress` (`cache`, `processed`, `total`). Only validated numeric progress
 from proxied SSE streams is exposed. Progress is absent after the first generated
 token and disappears with the completed request.
+
+`device_losses` lists GPU context losses of the last seven days, newest first, with
+`ts`, `model` and `detail` (`stalled`, `context_lost` or null). Each is also a
+`device_lost` lifecycle event. `cache_pressure.model` names the server the cache
+diagnostics describe, and `cache_pressure.ports` its host ports.
+
+`lora_adapters` (also in each `per_model` entry) lists the text adapters the
+engine has registered with `id`, `name`, `kind` (`lora`, `ablation` or
+`addition`) and default `scale`; null means unknown or unsupported.
+`lora_aliases` lists the configured model aliases. Requests carry `lora`, the
+non-zero adapters they ran with (`[]` for none, null when not recorded), and
+`lora_source` (`request`, `alias` or `default`).

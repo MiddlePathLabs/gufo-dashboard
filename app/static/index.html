@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Gufo Dashboard</title>
 <link rel="icon" id="favicon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='9' width='3' height='6' fill='%236aa9ff'/%3E%3Crect x='6.5' y='5' width='3' height='10' fill='%236aa9ff'/%3E%3Crect x='12' y='1' width='3' height='14' fill='%236aa9ff'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/app.css?v=20261118-chart-focus">
+<link rel="stylesheet" href="/static/app.css?v=20261217-sessions">
 <script>try { document.documentElement.dataset.theme = localStorage.getItem("gd.theme") === "light" ? "light" : "dark"; } catch { document.documentElement.dataset.theme = "dark"; }</script>
 </head>
 <body>
@@ -71,6 +71,17 @@
   <section id="live-view" class="view-stack" aria-label="Live operations">
     <div class="section-heading"><h2>Current state</h2><span class="muted">Refreshes every 3 seconds</span></div>
     <div class="live-grid">
+      <section class="panel live-panel host-panel" aria-labelledby="host-heading">
+        <div class="panel-head"><h2 id="host-heading">Host &amp; GPU</h2><button type="button" class="help-btn" data-help="host" aria-label="About host readings">?</button></div>
+        <div class="live-readings">
+          <div><span>CPU busy</span><strong id="live-cpu">—</strong></div>
+          <div><span>RAM used</span><strong id="live-ram">—</strong></div>
+          <div><span>GPU busy</span><strong id="live-gpu">—</strong></div>
+          <div><span>VRAM used</span><strong id="live-vram">—</strong></div>
+          <div><span>GTT used</span><strong id="live-gtt">—</strong></div>
+        </div>
+        <p class="note" id="host-note">Reading Linux host counters…</p>
+      </section>
       <section class="panel live-panel live-requests" aria-labelledby="active-heading">
         <div class="panel-head"><h2 id="active-heading">Active proxy requests</h2>
           <div class="panel-tools">
@@ -83,6 +94,26 @@
         <div class="request-overview" id="request-overview"></div>
         <div id="live-active" class="live-active" role="status">Waiting for status…</div>
       </section>
+      <section class="panel live-panel test-panel collapsed" aria-labelledby="test-heading">
+        <div class="panel-head"><h2><button type="button" id="test-toggle" class="panel-toggle" aria-expanded="false" aria-controls="test-body"><span id="test-heading">Test the current model</span></button></h2><button type="button" class="help-btn" data-help="test" aria-label="About test requests">?</button></div>
+        <div id="test-body" class="test-body" hidden>
+        <form id="test-form">
+          <label for="test-prompt">Prompt</label>
+          <textarea id="test-prompt" rows="3" maxlength="4000" placeholder="Ask a short question…" required></textarea>
+          <label id="test-model-wrap" class="test-mode" for="test-model-select" hidden>Model
+            <select id="test-model-select"></select>
+          </label>
+          <label id="test-mode-wrap" class="test-mode" for="test-mode" hidden>Projection
+            <select id="test-mode"><option value="plain">Off · plain</option><option value="projected">On · projected</option></select>
+          </label>
+          <label id="test-lora-wrap" class="test-mode" for="test-lora" hidden>LoRA
+            <select id="test-lora"></select>
+          </label>
+          <div class="test-actions"><span id="test-model" class="muted">No model selected</span><button id="test-send" class="btn" type="submit">Send test</button></div>
+        </form>
+        <div id="test-result" class="test-result" role="status" aria-live="polite">The response will appear here. Test requests are recorded in Activity.</div>
+        </div>
+      </section>
       <section class="panel live-panel engine-panel" aria-labelledby="engine-heading">
         <div class="panel-head"><h2 id="engine-heading">Engine</h2><button type="button" class="help-btn" data-help="engine" aria-label="About engine readings">?</button></div>
         <div id="backend-status" class="backend-status" aria-label="Backend availability"></div>
@@ -93,7 +124,14 @@
           <div><span>Decode gauge</span><strong id="live-decode-rate">—</strong></div>
         </div>
         <div id="live-engines" hidden></div>
+        <div id="live-sessions" class="live-sessions" hidden></div>
+        <p id="gpu-losses" class="note warn" hidden></p>
+        <div id="lora-controls" class="lora-controls" hidden></div>
         <p class="note">Engine-wide gauges include traffic sent directly to Gufo.</p>
+        <div class="rerank-section" aria-labelledby="live-rerank-heading">
+          <div class="rerank-heading"><h3 id="live-rerank-heading">Reranker</h3><span class="muted" title="Engine-wide counters since Gufo started, including rerank calls sent directly to Gufo. Both dashboard ports show the same service. Independent of the LLM filter.">Since Gufo started</span></div>
+          <div id="rerank-live" aria-live="polite"><p class="note">Waiting for rerank metrics…</p></div>
+        </div>
         <details id="context-controls" class="context-controls" hidden>
           <summary><span>Configuration</span><span id="config-summary" class="muted">Checking…</span></summary>
           <div class="configuration-fields">
@@ -119,32 +157,6 @@
         </details>
         <p id="config-notice" class="note" role="status" hidden></p>
       </section>
-      <section class="panel live-panel host-panel" aria-labelledby="host-heading">
-        <div class="panel-head"><h2 id="host-heading">Host &amp; GPU</h2><button type="button" class="help-btn" data-help="host" aria-label="About host readings">?</button></div>
-        <div class="live-readings">
-          <div><span>CPU busy</span><strong id="live-cpu">—</strong></div>
-          <div><span>RAM used</span><strong id="live-ram">—</strong></div>
-          <div><span>GPU busy</span><strong id="live-gpu">—</strong></div>
-          <div><span>VRAM used</span><strong id="live-vram">—</strong></div>
-          <div><span>GTT used</span><strong id="live-gtt">—</strong></div>
-        </div>
-        <p class="note" id="host-note">Reading Linux host counters…</p>
-      </section>
-      <section class="panel live-panel test-panel" aria-labelledby="test-heading">
-        <div class="panel-head"><h2 id="test-heading">Test the current model</h2><button type="button" class="help-btn" data-help="test" aria-label="About test requests">?</button></div>
-        <form id="test-form">
-          <label for="test-prompt">Prompt</label>
-          <textarea id="test-prompt" rows="3" maxlength="4000" placeholder="Ask a short question…" required></textarea>
-          <label id="test-model-wrap" class="test-mode" for="test-model-select" hidden>Model
-            <select id="test-model-select"></select>
-          </label>
-          <label id="test-mode-wrap" class="test-mode" for="test-mode" hidden>Projection
-            <select id="test-mode"><option value="plain">Off · plain</option><option value="projected">On · projected</option></select>
-          </label>
-          <div class="test-actions"><span id="test-model" class="muted">No model selected</span><button id="test-send" class="btn" type="submit">Send test</button></div>
-        </form>
-        <div id="test-result" class="test-result" role="status" aria-live="polite">The response will appear here. Test requests are recorded in Activity.</div>
-      </section>
     </div>
   </section>
   <div id="history-view" class="view-stack" hidden>
@@ -161,6 +173,11 @@
     <div class="card" data-card="requests"><div class="label">Requests</div><div class="value num" id="c-requests">—</div><div class="sub" id="c-requests-sub">&nbsp;</div></div>
     <div class="card" data-card="gen"><div class="label">Generated tokens</div><div class="value num" id="c-gen">—</div><div class="sub" id="c-gen-sub">&nbsp;</div></div>
     <div class="card" data-card="prompt"><div class="label">Prompt tokens</div><div class="value num" id="c-prompt">—</div><div class="sub" id="c-prompt-sub">&nbsp;</div></div>
+  </section>
+
+  <section class="panel rerank-history" aria-labelledby="rerank-history-heading">
+    <div class="panel-head"><h2 id="rerank-history-heading">Reranking</h2><span class="muted" title="Counter changes observed between complete polls in the selected range. Includes rerank calls sent directly to Gufo, independently of the LLM model filter. No counts are inferred before observation starts or across a restart.">All rerank traffic · selected range</span></div>
+    <div id="rerank-history"><p class="note">Loading observed rerank stats…</p></div>
   </section>
 
   <section class="row-charts" aria-label="Request telemetry">
@@ -218,7 +235,7 @@
           <option value="ttft">TTFT vs. prompt length</option><option value="cache">TTFT by cache state</option>
         </select></label>
         <label class="select"><span>Group by</span><select id="diagnostic-group">
-          <option value="none">None</option><option value="model">Model</option><option value="projection">Projection</option><option value="cache">Cache state</option>
+          <option value="none">None</option><option value="model">Model</option><option value="projection">Projection</option><option value="lora">LoRA</option><option value="cache">Cache state</option>
           <option value="draft">Draft activity</option><option value="context">Context used</option>
         </select></label>
         <label class="select" id="scatter-group-control" hidden><span>Show group</span><select id="scatter-group"></select></label>
@@ -266,6 +283,7 @@
           <button type="button" role="tab" data-tab="spec">Speculative</button>
           <button type="button" role="tab" data-tab="cache">Cache</button>
           <button type="button" role="tab" data-tab="projection" hidden>Projection</button>
+          <button type="button" role="tab" data-tab="lora" hidden>LoRA</button>
           <button type="button" role="tab" data-tab="gufo">Gufo counters</button>
         </div>
       </div>
@@ -285,6 +303,7 @@
           <button type="button" data-filter="vision">Vision</button>
           <button type="button" data-filter="streaming">Streaming</button>
           <button type="button" data-filter="projection" hidden>Projection</button>
+          <button type="button" data-filter="lora" hidden>LoRA</button>
         </div>
       </div>
       <div class="chart-window" id="feed-window" hidden><span id="feed-window-text"></span><button class="btn" id="feed-reset-zoom" type="button">Clear time filter</button></div>
@@ -328,7 +347,7 @@
 </dialog>
 
 <script src="/static/vendor/chart.umd.min.js"></script>
-<script src="/static/observability.js?v=20261118-chart-focus"></script>
-<script src="/static/app.js?v=20261122-yarn-profile"></script>
+<script src="/static/observability.js?v=20261217-sessions"></script>
+<script src="/static/app.js?v=20261217-sessions"></script>
 </body>
 </html>

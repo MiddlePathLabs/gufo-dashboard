@@ -33,7 +33,8 @@ How figures are computed:
   (null, never 0).
 - **Draft acceptance** = `Σ accepted / Σ drafted`. **Cache hit rate** =
   hits / requests that report `cache_hit`.
-- **TTFT** = Gufo's `usage.gufo.ttft_ms`; else, for streams only, the
+- **TTFT** = Gufo's `usage.gufo.ttft_ms`, or the `Server-Timing` header of a
+  non-streamed reply; else, for streams only, the
   proxy-measured time to the first non-empty content/reasoning delta
   (`ttft_source = proxy_stream`); else none. Proxy TTFB is never TTFT.
 - **Rates, TTFT, cache and acceptance are always per model.** The "All
@@ -42,7 +43,7 @@ How figures are computed:
 ## Limitations
 
 - No `usage.gufo` for Responses, Messages or Completions: TTFT is
-  proxy-measured when streaming and unavailable otherwise; no queue, cache-hit
+  proxy-measured when streaming and read from `Server-Timing` otherwise; no queue, cache-hit
   or scheduler fields for those endpoints.
 - Gufo reports no uptime; the dashboard shows **observed ready duration**
   (since it first saw Gufo ready after the last down / counter reset).
@@ -50,9 +51,10 @@ How figures are computed:
   0.10.0: token text arrives as `text_delta`/`thinking_delta` events (either
   counts as the first token) and tool arguments as `input_json_delta`, which
   is not counted as a token.
-- KV usage (`kv_cache_usage_ratio`) and `/slots` are ignored. Both became
-  meaningful in Gufo 0.7.0 (in-flight token ratio; live session reports), but
-  the dashboard does not consume them. Gufo 0.7.0 also adds
+- The Engine panel lists Gufo's sessions live from `/slots`, with totals since
+  start from the `gufo_slot_*` counters (Gufo 0.43+). A session is a processing
+  slot, not a conversation, and none of this is stored.
+- KV usage (`kv_cache_usage_ratio`) is ignored. Gufo 0.7.0 also adds
   `prompt_tokens_cached_total`, process-time totals, `n_tokens_max`, and
   spec-decode round counters; they are recorded in the versioned captures and
   not yet consumed. Gufo 0.17 adds the prompt-lookup counters
@@ -91,8 +93,9 @@ The optional [host cache observer](deployment.md#cache-pressure-observer) makes
 capacity budgets, observed RAM entry-limit evictions, disk LRU evictions, skipped
 captures, and recent event timestamps available in the Cache panel. Counts cover
 the retained log window, not all-time totals. Rotation or the observer’s tail
-limit can shorten that window. Live occupied-slot counts are unavailable; RAM
-byte-limit removals are deliberately suppressed by Gufo and cannot be counted.
+limit can shorten that window. Live occupied-slot counts are unavailable.
+`component-cache-v1` servers (Gufo 0.13+) also log byte-limit removals and the RAM
+cache size at each change; older ones do not, so neither is shown for them.
 Capacity is a budget, not measured allocation.
 
 The Cache panel separates execution sessions from conversation-cache retention.
@@ -147,3 +150,28 @@ capture. Capture limits affect saved text only. Requests sent directly to Gufo,
 old requests recorded without capture, and expired/deleted text cannot be
 reconstructed. See [Privacy](privacy.md#optional-text-capture) for retention,
 queue limits, and deletion details.
+
+## Native reranking
+
+Live operations shows Gufo-lifetime rerank request counts, in-flight calls,
+documents received, successful-call input tokens and mean service duration.
+Request analysis shows the corresponding counter changes observed during the
+selected range. Both views include outcome counts and latency buckets.
+
+These readings come from `gufo_rerank_*` on `/metrics`, so rerank
+requests sent directly to Gufo are included. They are independent of the LLM model
+filter and are the same on the plain and projection dashboard ports. They do
+not contribute to LLM token, throughput or request-history totals.
+
+The mean is `1000 × request_seconds_sum / request_seconds_count`, including
+waiting for the runner, over all measured service calls. Failed means errors
+plus device-loss outcomes; invalid and cancelled calls remain separate.
+Histogram rows show non-overlapping bucket counts, rather than cumulative totals.
+
+History begins with the first complete observed interval and is reset safely
+when a service restarts, changes model, or metrics become unavailable. A
+counter reset is not attributed to the preceding interval. Time bounds include
+only complete intervals. Idle observations are compacted to a five-minute
+heartbeat; busy counter changes are retained at the normal polling interval.
+Rerank history follows the configured retention window, including `range=all`;
+clearing stats clears it too. Existing LLM rows survive the schema migration.

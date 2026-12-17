@@ -184,7 +184,8 @@ def test_responses_stream_and_nonstream(dash: Dash) -> None:
     assert s["finish_reason"] == "incomplete:max_output_tokens"
     assert s["draft_tokens"] == 14 and s["draft_tokens_accepted"] == 12
     assert s["ttft_source"] == "proxy_stream"  # from reasoning_summary_text.delta
-    assert n["ttft_ms"] is None and n["ttft_source"] is None
+    # Only the Server-Timing header carries it on these endpoints.
+    assert n["ttft_ms"] > 0 and n["ttft_source"] == "gufo"
     assert n["proxy_ttfb_ms"] is not None
     assert n["reasoning_tokens"] == 16
 
@@ -200,10 +201,11 @@ def test_messages_and_native_completion(dash: Dash) -> None:
     msg, msg_s, nat, nat_s = rows
     assert msg["prompt_tokens"] == 42 and msg["cached_tokens"] == 42
     assert msg["finish_reason"] == "max_tokens"
-    assert msg["ttft_ms"] is None and msg["draft_tokens"] == 10
+    assert msg["ttft_ms"] == 6.011 and msg["ttft_source"] == "gufo"
+    assert msg["draft_tokens"] == 10
     assert msg_s["http_status"] == 400 and msg_s["error_code"] == "invalid_request"
     assert nat["prompt_tokens"] == 1 and nat["completion_tokens"] == 16
-    assert nat["finish_reason"] == "length" and nat["ttft_ms"] is None
+    assert nat["finish_reason"] == "length" and nat["ttft_source"] == "gufo"
     assert nat_s["error_code"] == "invalid_request"
 
 

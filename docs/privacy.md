@@ -6,7 +6,7 @@ Table `request_stats` contains one row per recorded request:
 
 ```
 id, started_at_ms, completed_at_ms, endpoint, model, gufo_request_id,
-is_streaming, is_vision, image_count, http_status, error_code, finish_reason,
+is_streaming, is_vision, image_count, projection, lora, lora_source, http_status, error_code, finish_reason,
 prompt_tokens, cached_tokens, prefill_tokens, completion_tokens, reasoning_tokens,
 prompt_tokens_per_second, completion_tokens_per_second, prefill_ms, decode_ms,
 ttft_ms, ttft_source, queue_ms, mean_inter_token_ms, max_inter_token_ms,
@@ -25,7 +25,9 @@ plus `events` (`gufo_up`, `gufo_down`, `model_changed`, `counter_reset`,
 String columns (`model`, `execution_plan`, `cache_miss_reason`,
 `finish_reason`, `error_code`, `gufo_request_id`) are kept only if they are
 short and match `^[A-Za-z0-9_.:/-]+$`. `extra_metrics` holds only numeric or
-boolean `usage.gufo` fields with snake_case keys (max 64).
+boolean `usage.gufo` fields with snake_case keys (max 64). `lora` holds the ids,
+scales, kinds and file names of the text adapters a request ran with, never their
+directories.
 
 ## Excluded content
 
@@ -33,7 +35,8 @@ With content capture off (the default), the application does not intentionally
 store or log request/response bodies, prompts, or outputs. In either mode, it
 excludes separate reasoning fields, images or image URLs (only an image *count*),
 attachments, tool definitions, arguments or results, `Authorization` / API keys / cookies, client IPs,
-query strings, upstream error messages (only `error.code`), `/slots` content.
+query strings, upstream error messages (only `error.code`). From `/slots` it shows
+live token counts and timings only, and stores none of it.
 Uvicorn's access log is off; the app logs method, route, status, duration and
 Gufo request ID only. The default-mode canary test (`tests/test_privacy.py`)
 checks the SQLite main/WAL/SHM files and all captured logs.
@@ -113,7 +116,8 @@ for a single-user homelab, but other users should know when capture is enabled.
 The host cache observer reads a bounded window of Docker logs transiently. It
 writes no raw log text, prompts, answers, client addresses, credentials, request
 IDs, or filesystem paths to the snapshot. The saved JSON contains capacity
-numbers, fixed cache event types/reasons, timestamps, the runtime image version,
+numbers, fixed cache event types/reasons, GPU loss times and kinds, the server's
+host ports, a hash identifying the container run, timestamps, the runtime image version,
 and effective log-level metadata. The dashboard reads this optional local file;
 it has no Docker socket or Docker permissions. The snapshot is replaced atomically
 with owner-only permissions. Its bounded event window is independent of request

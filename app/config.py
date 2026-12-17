@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from typing import overload
 from urllib.parse import urlsplit
 
+from .lora import LoraAlias, parse_aliases
+
 
 def _optional_int_env(name: str) -> int | None:
     value = os.environ.get(name, "").strip()
@@ -66,6 +68,14 @@ class Settings:
     # Appended to model ids listed on the projection port, and stripped from
     # requests there, so clients show the two ports as different models.
     projection_model_suffix: str = "-projection"
+    # Served model ids that are uncensored in their weights and load no
+    # projection vector. The projection port sends them "projection": false
+    # instead of true (Gufo refuses true without a vector), so clients of
+    # that port keep working when such a model is served.
+    projection_native_models: tuple[str, ...] = ()
+    # Extra model ids on the main port, each a served model plus a text adapter
+    # selection, for clients that can pick a model but not send "lora".
+    lora_aliases: tuple[LoraAlias, ...] = ()
     dashboard_allowed_hosts: tuple[str, ...] = ("localhost",)
     capture_content: bool = False
     content_retention_days: int = 7
@@ -162,6 +172,10 @@ class Settings:
             projection_model_suffix=env.get(
                 "PROJECTION_MODEL_SUFFIX", cls.projection_model_suffix
             ).strip(),
+            projection_native_models=tuple(
+                m.strip() for m in env.get("PROJECTION_NATIVE_MODELS", "").split(",") if m.strip()
+            ),
+            lora_aliases=parse_aliases(env.get("LORA_MODEL_ALIASES", "")),
             dashboard_allowed_hosts=tuple(
                 host.strip().lower().rstrip(".")
                 for host in env.get("DASHBOARD_ALLOWED_HOSTS", "localhost").split(",")

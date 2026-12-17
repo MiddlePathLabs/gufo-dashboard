@@ -167,6 +167,34 @@ def test_projection_port_lists_aliased_models(pdash: Dash, fake: FakeGufo) -> No
     assert fake.requests[-1].path == "/v1/models"
 
 
+def test_native_reranker_is_listed_only_on_plain_port(pdash: Dash, fake: FakeGufo) -> None:
+    def listing(request: Request, body: bytes) -> Response | None:
+        if request.url.path == "/v1/models":
+            return Response(
+                json.dumps(
+                    {
+                        "object": "list",
+                        "data": [
+                            {"id": MODEL},
+                            {"id": "hindsight-ai/hs-rerank-1", "capability": "rerank"},
+                        ],
+                    }
+                ),
+                media_type="application/json",
+            )
+        return None
+
+    fake.override = listing
+    with _projection_client(pdash) as projected, pdash.client() as plain:
+        assert [m["id"] for m in projected.get("/v1/models").json()["data"]] == [
+            f"{MODEL}-projection"
+        ]
+        assert [m["id"] for m in plain.get("/v1/models").json()["data"]] == [
+            MODEL,
+            "hindsight-ai/hs-rerank-1",
+        ]
+
+
 def test_projection_port_single_model_lookup(pdash: Dash, fake: FakeGufo) -> None:
     def single(request: Request, body: bytes) -> Response | None:
         if request.url.path == f"/v1/models/{MODEL}":
@@ -276,3 +304,94 @@ def test_projection_comparison_without_projected_rows(dash: Dash) -> None:
         dash.wait_rows(1)
         [m] = client.get("/api/projection").json()["per_model"]
     assert m["projected"] is None and m["plain"]["requests"] == 1
+
+
+# --- PROJECTION_NATIVE_MODELS: models uncensored in their weights -------------
+
+
+@pytest.fixture
+def ndash(tmp_path: Path, fake_server: ServerThread) -> Iterator[Dash]:
+    d = make_projection_dash(tmp_path, fake_server.url, projection_native_models=(MODEL,))
+    yield d
+    d.server.stop()
+
+
+@pytest.mark.parametrize("model", [MODEL, MODEL + "-projection"])
+def test_projection_port_leaves_native_model_unsteered(
+    ndash: Dash, fake: FakeGufo, model: str
+) -> None:
+    with _projection_client(ndash) as client:
+        r = client.post("/v1/chat/completions", json={**CHAT, "model": model})
+    assert r.status_code == 200
+    assert r.headers["x-gufo-dashboard-projection"] == "native"
+    sent = _forwarded(fake)
+    assert sent["projection"] is False and sent["model"] == MODEL
+    assert ndash.wait_rows(1)[0]["projection"] == 2
+
+
+@pytest.mark.parametrize("model", [None, ""])
+def test_projection_port_native_default_model(
+    ndash: Dash, fake: FakeGufo, model: str | None
+) -> None:
+    # Gufo serves its primary model to a request naming none; so does the port.
+    ndash.ctx.poller.model = MODEL
+    body = {k: v for k, v in CHAT.items() if k != "model"}
+    if model is not None:
+        body["model"] = model
+    with _projection_client(ndash) as client:
+        r = client.post("/v1/chat/completions", json=body)
+    assert r.status_code == 200 and r.headers["x-gufo-dashboard-projection"] == "native"
+    assert _forwarded(fake)["projection"] is False
+
+
+def test_projection_port_steers_unnamed_request_for_other_primary(
+    ndash: Dash, fake: FakeGufo
+) -> None:
+    ndash.ctx.poller.model = "some-other-model"
+    body = {k: v for k, v in CHAT.items() if k != "model"}
+    with _projection_client(ndash) as client:
+        r = client.post("/v1/chat/completions", json=body)
+    assert "x-gufo-dashboard-projection" not in r.headers
+    assert _forwarded(fake)["projection"] is True
+    assert ndash.wait_rows(1)[0]["projection"] == 1
+
+
+def test_projection_port_keeps_explicit_true_for_native_model(ndash: Dash, fake: FakeGufo) -> None:
+    with _projection_client(ndash) as client:
+        r = client.post("/v1/chat/completions", json={**CHAT, "projection": True})
+    assert "x-gufo-dashboard-projection" not in r.headers
+    assert _forwarded(fake)["projection"] is True
+    assert ndash.wait_rows(1)[0]["projection"] == 1
+
+
+def test_main_port_ignores_native_models(ndash: Dash, fake: FakeGufo) -> None:
+    with ndash.client() as client:
+        r = client.post("/v1/chat/completions", json=CHAT)
+    assert "x-gufo-dashboard-projection" not in r.headers
+    assert _forwarded(fake)["projection"] is False
+    assert ndash.wait_rows(1)[0]["projection"] == 0
+
+
+def test_analyze_request_native_models() -> None:
+    body = json.dumps(CHAT).encode()
+    info = extract.analyze_request("chat", body, default_projection=True, native_models={MODEL})
+    assert info.native and info.projection is False
+    assert json.loads(info.body)["projection"] is False
+    unnamed = json.dumps({"messages": CHAT["messages"]}).encode()
+    assert extract.analyze_request(
+        "chat", unnamed, default_projection=True, native_models={MODEL}, default_model=MODEL
+    ).native
+    unknown = extract.analyze_request(
+        "chat", unnamed, default_projection=True, native_models={MODEL}
+    )
+    assert not unknown.native and unknown.projection is True
+    # Without default_projection (the plain port) the list changes nothing.
+    plain = extract.analyze_request("chat", body, force_projection_off=True, native_models={MODEL})
+    assert not plain.native and plain.projection is False
+
+
+def test_native_models_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.config import Settings
+
+    monkeypatch.setenv("PROJECTION_NATIVE_MODELS", " a-model , ,b-model ")
+    assert Settings.from_env().projection_native_models == ("a-model", "b-model")
