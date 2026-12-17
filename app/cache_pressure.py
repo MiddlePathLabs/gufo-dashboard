@@ -48,7 +48,20 @@ REASONS = {
     "serialization_failure",
     "restore_failure",
     "unsupported",
+    # component-cache-v1 disk evictions, and any skip reason not listed here.
+    "admission",
+    "metadata",
+    "max_age",
+    "other",
 }
+# Gufo's RetentionReason and SnapshotEventReason enums, logged as numbers.
+_RETENTION_REASONS = {1: "byte_capacity", 2: "entry_capacity", 5: "capture_failure"}
+_SNAPSHOT_REASONS = {0: "byte_capacity", 1: "capture_failure", 2: "reservation_mismatch"}
+_LOSS = re.compile(
+    r"^\S+ \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[ERROR\] \[[a-z_]+\] event=device_lost (.*)"
+)
+LOSS_REASONS = ("stalled", "context_lost")
+MAX_LOSSES = 20
 
 
 class CacheLogSummary:
@@ -64,6 +77,7 @@ class CacheLogSummary:
             disk_configured=False,
             config_source=None,
             events=[],
+            device_losses=[],
         )
         self.level = level
 
@@ -75,6 +89,12 @@ class CacheLogSummary:
             return
         if self.state["window_start_ms"] is None:
             self.state["window_start_ms"] = ts
+        if loss := _LOSS.match(line):
+            # Only which of the two ways it was lost; never the log text.
+            how = "stalled" if "scheduler made no progress" in loss[1] else "context_lost"
+            losses = [*self.state["device_losses"], {"ts_ms": ts, "reason": how}]
+            self.state["device_losses"] = losses[-MAX_LOSSES:]
+            return
         if not re.match(
             r"^\S+ \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[(?:INFO|WARN|DEBUG|ERROR)\] \[cache\] ",
             line,
@@ -84,6 +104,8 @@ class CacheLogSummary:
         event = fields.get("event")
         schema = fields.get("schema")
         component = schema == "component-cache-v1"
+        if component and self._component_pressure(event, fields, ts):
+            return
         if event not in {
             "snapshot_cache_configured",
             "disk_cache_configured",
@@ -174,6 +196,57 @@ class CacheLogSummary:
         )
         s["events"] = s["events"][-20:]
 
+    def _component_pressure(self, event: str | None, fields: dict[str, str], ts: int) -> bool:
+        """Removals and refusals as component-cache-v1 servers log them."""
+
+        def number(key: str) -> int | None:
+            value = fields.get(key, "")
+            return int(value) if value.isdecimal() and len(value) <= 19 else None
+
+        size: int | None = None
+        reason: str | None
+        action: str | None
+        if event == "retention":
+            s = self.state
+            s["ram_last_retained_bytes"] = number("ledger_bytes")
+            s["ram_last_sample_ms"] = ts
+            reason = _RETENTION_REASONS.get(number("reason") or 0)
+            action = {1: "skipped", 2: "removed"}.get(number("action") or 0)
+            # Replaced, edited and shutdown removals are not cache pressure.
+            if action is None or reason is None:
+                return True
+            tier, size = "ram", number("unique_bytes_freed") if action == "removed" else None
+        elif event == "snapshot_skipped":
+            code = number("reason")
+            tier, action = "ram", "skipped"
+            reason = _SNAPSHOT_REASONS.get(code, "other") if code is not None else "other"
+            size = number("bytes")
+        elif event == "disk_entry_evicted":
+            tier, action, reason = "disk", "removed", fields.get("reason", "")
+            size = number("payload_bytes")
+        elif event == "persistence_skipped":
+            tier, action, reason = "disk", "skipped", fields.get("reason", "")
+        else:
+            return False
+        key = {
+            ("ram", "removed"): "ram_entry_evictions",
+            ("ram", "skipped"): "ram_skipped",
+            ("disk", "removed"): "disk_lru_evictions",
+            ("disk", "skipped"): "disk_skipped",
+        }[tier, action]
+        self.state[key] = (self.state[key] or 0) + 1
+        self.state["events"].append(
+            {
+                "ts_ms": ts,
+                "tier": tier,
+                "action": action,
+                "reason": reason if reason in REASONS else "other",
+                "bytes": size,
+            }
+        )
+        self.state["events"] = self.state["events"][-20:]
+        return True
+
 
 _CARRIED_FIELDS = (
     "ram_configured",
@@ -196,11 +269,14 @@ def carry_forward_config(state: dict[str, Any], previous: Any) -> None:
     The config startup lines exist once per container; once request logs push
     them past the observer's tail window, event counts stay current but the
     capacities would blank. Reuse them from the previous snapshot while the
-    Gufo version is unchanged, so a container swap cannot stitch configs.
+    Gufo version and the container run (`instance`) are unchanged, so a swap or
+    a restart cannot stitch configs.
     """
     if state.get("ram_configured") or state.get("disk_configured"):
         return
-    if not isinstance(previous, dict) or previous.get("gufo_version") != state.get("gufo_version"):
+    if not isinstance(previous, dict) or any(
+        previous.get(key) != state.get(key) for key in ("gufo_version", "instance")
+    ):
         return
     if not previous.get("ram_configured") and not previous.get("disk_configured"):
         return
@@ -209,6 +285,12 @@ def carry_forward_config(state: dict[str, Any], previous: Any) -> None:
         if value is not None:
             state[key] = value
     state["config_source"] = "carried"
+
+
+def _ports(value: Any) -> list[int]:
+    if not isinstance(value, list):
+        return []
+    return [p for p in value[:16] if type(p) is int and 0 < p < 65536]
 
 
 def read_cache_pressure(path: str, now: int) -> dict[str, Any]:
@@ -244,7 +326,20 @@ def read_cache_pressure(path: str, now: int) -> dict[str, Any]:
         if obj.get("config_source") in ("window", "carried")
         else None,
         events=[],
+        ports=_ports(obj.get("ports")),
+        device_losses=[],
     )
+    losses = obj.get("device_losses")
+    for loss in losses[-MAX_LOSSES:] if isinstance(losses, list) else ():
+        if isinstance(loss, dict) and (ts := as_int(loss.get("ts_ms"))) is not None:
+            reason = loss.get("reason")
+            result["device_losses"].append(
+                {
+                    "ts_ms": ts,
+                    "reason": reason if reason in LOSS_REASONS else None,
+                    "ports": _ports(loss.get("ports")),
+                }
+            )
     events = obj.get("events")
     if isinstance(events, list):
         for event in events[-20:]:

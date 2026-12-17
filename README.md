@@ -216,6 +216,43 @@ all traffic. The page served on the projection port is marked with a violet
 "Projection port" badge, and each page shows the other port's base URL. The
 **Projection** insight tab compares plain and projected requests side by side.
 
+### LoRA and steering vectors
+
+Gufo can load text adapters at start-up (`--lora`, `--lora-scaled`,
+`--steering-ablation`, `--steering-addition`) and choose among them per request.
+The dashboard supports them alongside the projection port; use either one.
+Nothing needs configuring: the controls below appear once a server reports
+adapters at `GET /lora-adapters`.
+
+- **Per request.** Send `"lora": [{"id": 0, "scale": 1}]` to Chat Completions,
+  Completions or Responses. The list is forwarded unchanged.
+- **By model name.** For clients that can pick a model but not send extra
+  fields, set `LORA_MODEL_ALIASES`:
+
+  ```
+  LORA_MODEL_ALIASES={"qwen-styled": {"model": "qwen", "lora": [{"id": 0, "scale": 0.8}]}}
+  ```
+
+  The main port then also lists `qwen-styled` in `/v1/models`, and requests
+  naming it run as `qwen` with those adapters, unless they send their own `lora`
+  list. `/v1/messages` cannot select adapters in Gufo, so an alias there gets
+  `400 lora_alias_unsupported_endpoint`. Adapter ids follow the order of Gufo's
+  start-up arguments; update the aliases when that changes.
+- **As the default.** The Engine panel in Live operations lists the registered
+  adapters with their default scales and can change them. Defaults apply to
+  every request without its own list, from every client, until Gufo restarts.
+
+Requests record the adapters they ran with and who chose them, with a `LORA`
+badge, a request-detail row, an Activity filter and a **LoRA** insight tab that
+compares each selection with plain and projected traffic. For requests that
+inherit the defaults, the recorded scales are those of the last status poll, so a
+change made directly in Gufo can be missed for up to `POLL_INTERVAL_SECONDS`.
+
+The projection port is unaffected: it still only adds `"projection": true`, and
+does not list the aliases. Default adapters, or a `lora` list sent to that port,
+apply on top of the projection; send `"projection": false` or use the main port
+to run an adapter alone.
+
 ## Optional question-and-answer audit
 
 ![Optional content capture showing a demo question and generated answer](docs/images/content-demo.jpg)

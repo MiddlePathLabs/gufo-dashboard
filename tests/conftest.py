@@ -18,7 +18,7 @@ import pytest
 import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import Response, StreamingResponse
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from app.config import Settings
@@ -96,6 +96,9 @@ class FakeGufo:
     model: str = "fixture-model-a"
     metrics_text: bytes = field(default_factory=lambda: fixture_bytes("metrics_before"))
     ready: bool = True
+    # Registered text adapters; None = a Gufo without /lora-adapters.
+    lora: list[dict[str, Any]] | None = None
+    slots: bytes = b'[{"id":0,"prompt":""}]'
 
     def sse(self, body: bytes, name: str) -> Response:
         size = self.chunk_size
@@ -150,9 +153,15 @@ class FakeGufo:
             return self.fixed("models")
         if path == "/metrics":
             return Response(self.metrics_text, headers=dict(fixture_headers("metrics_before")))
+        if path == "/lora-adapters" and self.lora is not None:
+            if method == "POST":
+                scales = {e["id"]: e["scale"] for e in json.loads(body)}
+                self.lora = [{**a, "scale": scales.get(a["id"], 0)} for a in self.lora]
+                return JSONResponse({"success": True})
+            return JSONResponse(self.lora)
         if path == "/slots":
             return Response(
-                b'[{"id":0,"prompt":""}]',
+                self.slots,
                 headers={"Content-Type": "application/json", "X-Request-ID": "r99"},
             )
         if method != "POST":

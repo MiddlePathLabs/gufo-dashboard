@@ -25,8 +25,9 @@ from starlette.websockets import WebSocket
 
 from .api import router
 from .backends import Backends
+from .cache_pressure import read_cache_pressure
 from .config import Settings
-from .db import StatsWriter, connect, init_db
+from .db import StatsWriter, connect, init_db, now_ms
 from .host_telemetry import HostTelemetry
 from .poller import Poller
 from .proxy import KNOWN_ROUTES, InFlightTracker, Proxy
@@ -229,6 +230,9 @@ def create_app(settings: Settings | None = None) -> ASGIApp:
             settings.gufo_api_key,
             base_url_fn=backends.primary if backends.multi else None,
             backend_urls=settings.gufo_backends,
+            logged_losses=lambda: read_cache_pressure(settings.gufo_cache_state_path, now_ms()).get(
+                "device_losses", []
+            ),
         )
         conn = connect(settings.database_path)
         try:
@@ -250,6 +254,13 @@ def create_app(settings: Settings | None = None) -> ASGIApp:
             projection_model_suffix=settings.projection_model_suffix,
             force_plain_projection_off=settings.projection_port is not None,
             backends=backends,
+            projection_native_models=settings.projection_native_models,
+            default_model=lambda: poller.model,
+            lora_aliases=settings.lora_aliases,
+            lora_adapters=lambda url: (
+                engine.lora_adapters if (engine := poller.serving(url=url)) else None
+            ),
+            on_device_lost=poller.on_device_lost,
         )
         app.state.ctx = AppContext(
             settings,

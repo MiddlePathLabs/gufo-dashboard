@@ -149,7 +149,7 @@ window.createObservability = function ({
     compact: saved?.compact === true,
     trend: saved?.trend === true,
     scatter: Object.hasOwn(SCATTER_METRICS, saved?.scatter) ? saved.scatter : "decode",
-    group: ["none", "model", "projection", "cache", "draft", "context"].includes(saved?.group) ? saved.group : "model",
+    group: ["none", "model", "projection", "lora", "cache", "draft", "context"].includes(saved?.group) ? saved.group : "model",
   };
   const panels = new Map();
   let ts = null, window = null, drilldown = null, hover = null, brush = null;
@@ -603,9 +603,10 @@ window.createObservability = function ({
     }
   }
   const countedError = (r) => r.http_status >= 400 || r.error_code === "upstream_unreachable";
+  const loraLabel = (list) => list.length ? list.map((a) => `${a.name?.replace(/\.gguf$/i, "") || "adapter " + a.id} ×${a.scale}`).join(" + ") : "off";
   function requestLabels(r) {
     const cache = r.cache_hit === 1 ? "hit" : r.cache_hit === 0 ? "miss" : "unknown";
-    const projection = r.projection === 1 ? "on" : r.projection === 0 ? "off" : "unknown";
+    const projection = r.projection === 1 ? "on" : r.projection === 2 ? "native (in weights)" : r.projection === 0 ? "off" : "unknown";
     const timingSource = { gufo: "Gufo", proxy_stream: "proxy" }[r.ttft_source];
     return [
       ["Model", r.model || "Unknown"],
@@ -613,6 +614,7 @@ window.createObservability = function ({
       ["TTFT", fMs(r.ttft_ms) + (timingSource ? " · " + timingSource : "")],
       ...(isNum(r.completion_tokens_per_second) ? [["Decode", format["tok/s"](r.completion_tokens_per_second)]] : []),
       ["Cache / projection", cache + " / " + projection],
+      ...(r.lora ? [["LoRA", loraLabel(r.lora)]] : []),
       ["Result", (r.http_status ? "HTTP " + r.http_status : "Status unavailable") + (r.error_code ? " · " + r.error_code : "")],
       ...(outliers.has(r.id) ? [["Outlier", outliers.get(r.id).join(" · ")]] : []),
     ];
@@ -790,7 +792,8 @@ window.createObservability = function ({
   function groupName(r, grouping, includeUnknown = true) {
     const unknown = (name) => includeUnknown ? name : null;
     switch (grouping) {
-      case "projection": return r.projection === 1 ? "Projection on" : r.projection === 0 ? "Projection off" : unknown("Projection unknown");
+      case "projection": return r.projection === 1 ? "Projection on" : r.projection === 2 ? "Projection native" : r.projection === 0 ? "Projection off" : unknown("Projection unknown");
+      case "lora": return r.lora ? "LoRA " + loraLabel(r.lora) : unknown("LoRA not recorded");
       case "cache": return r.cache_hit === 1 ? "Cache hit" : r.cache_hit === 0 ? "Cache miss" : unknown("Cache unknown");
       case "draft": return r.draft_tokens > 0 ? "Draft tokens reported" : r.draft_tokens === 0 ? "Zero drafts reported" : unknown("Draft activity unknown");
       case "context": {

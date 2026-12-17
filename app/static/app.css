@@ -16,6 +16,7 @@
   --series-2: #c3cbd6;
   --series-3: #8a7cf0;
   --proj: #c08cff;
+  --lora: #4cc9b0;
   --proj-dim: rgba(192, 140, 255, 0.16);
   --chart-grid: rgba(152, 163, 179, .10);
   --chart-bar: rgba(106, 169, 255, .45);
@@ -52,6 +53,7 @@
   --series-2: #6a7686;
   --series-3: #6c50b8;
   --proj: #7044a6;
+  --lora: #0b7a66;
   --proj-dim: rgba(112, 68, 166, .1);
   --chart-grid: rgba(86, 100, 118, .14);
   --chart-bar: rgba(40, 93, 184, .32);
@@ -101,6 +103,8 @@ button { font: inherit; color: inherit; }
 body.on-projection .topbar { box-shadow: inset 0 2px 0 var(--proj); }
 body.on-projection #proxy-url-wrap { background: var(--proj-dim); }
 body.on-projection #proxy-kind { color: var(--proj); }
+.badge.lora { border-color: color-mix(in srgb, var(--lora) 50%, transparent); color: var(--lora); }
+table.compare td.lora, table.compare th.lora { color: var(--lora); }
 .badge.proj { border-color: rgba(192, 140, 255, 0.5); color: var(--proj); }
 table.compare td.proj, table.compare th.proj { color: var(--proj); }
 .icon-btn { background: none; border: 0; padding: 4px; cursor: pointer; color: var(--muted); display: inline-flex; flex: none; border-radius: 4px; }
@@ -162,6 +166,13 @@ main { padding: var(--gap) 16px 24px; display: grid; gap: var(--gap); }
 .context-head span { font-size: var(--fs-small); }
 .context-options { display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-end; }
 .context-options .btn:disabled { opacity: .55; cursor: not-allowed; }
+.lora-controls { padding: 10px var(--pad) 0; border-top: 1px solid var(--border); }
+.lora-controls .lora-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: var(--fs-small); }
+.lora-controls .lora-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.lora-controls input { width: 84px; background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 4px; padding: 4px 6px; }
+.lora-controls .lora-actions { display: flex; gap: 8px; margin-top: 10px; }
+.lora-controls .btn:disabled { opacity: .55; cursor: not-allowed; }
+.lora-controls .note { margin: 8px 0 12px; }
 .context-controls .note { margin: 8px 0 12px; }
 .context-controls .context-fit { margin-bottom: 0; }
 .context-fit[data-verdict="shared"] { color: var(--warn, var(--text)); }
@@ -556,19 +567,29 @@ dialog p { margin: 0 0 16px; color: var(--muted); }
 .prefill-bar { display: flex; height: 3px; margin-top: 6px; border-radius: 2px; background: var(--panel-2); overflow: hidden; }
 .prefill-cached { background: var(--muted); }
 .prefill-done { background: var(--accent); }
+
+/* Gufo's sessions: one row each, idle ones a single quiet line. */
+.live-sessions { padding: 10px var(--pad) 4px; border-top: 1px solid var(--border); }
+.live-sessions h3 { margin: 0 0 4px; font-size: 13px; font-weight: 600; color: var(--text-strong); overflow-wrap: anywhere; }
+.live-sessions h3 ~ h3 { margin-top: 12px; }
+.session-row { display: grid; grid-template-columns: 1.8em 6.5em minmax(0, 1fr); gap: 2px 10px; align-items: start; padding: 7px 0; border-bottom: 1px solid var(--border); font-size: var(--fs-small); line-height: 20px; font-variant-numeric: tabular-nums; }
+.session-row:last-child { border-bottom: 0; }
+.session-id { color: var(--muted); }
+.session-now { color: var(--text); overflow-wrap: anywhere; }
+.session-total { color: var(--muted); overflow-wrap: anywhere; }
 @media (max-width: 600px) {
   .active-request { grid-template-columns: auto 1fr; }
   .active-body { grid-column: 1 / -1; }
 }
 
-.live-grid { grid-template-areas: "requests engine" "test host"; }
+/* Left column: Host, then Requests, then Test, stacked whatever Engine's
+   height; Engine fills the right column. The trailing 1fr row absorbs the
+   difference, so neither column waits for the other. */
+.live-grid { grid-template-areas: "host engine" "requests engine" "test engine" ". engine"; grid-template-rows: auto auto auto 1fr; }
 .engine-panel { grid-area: engine; }
 .host-panel { grid-area: host; }
 .live-requests { grid-area: requests; }
 .test-panel { grid-area: test; }
-@media (max-width: 900px) {
-  .live-grid { grid-template-areas: "requests" "engine" "host" "test"; }
-}
 
 /* Operations lead with requests; configuration stays available without taking over. */
 .live-active { max-height: 380px; }
@@ -602,8 +623,33 @@ dialog p { margin: 0 0 16px; color: var(--muted); }
 .context-controls > div + div { margin: 0; padding: 0; border: 0; }
 .configuration-fields > div + div { border-top: 1px solid var(--border); padding-top: 12px; margin-top: 12px; }
 @media (max-width: 900px) {
-  .live-grid { grid-template-areas: "requests" "engine" "host" "test"; }
+  .live-grid { grid-template-areas: "host" "requests" "test" "engine"; grid-template-rows: none; }
 }
 @media (min-width: 1800px) {
-  .live-grid { grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1fr); grid-template-areas: "requests engine host" "test engine host"; }
+  .live-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); }
 }
+
+/* Test panel: collapsed to its header until opened. */
+.test-panel.collapsed { min-height: 0; }
+.test-panel.collapsed .panel-head { border-bottom: 0; }
+.panel-toggle { display: inline-flex; align-items: center; gap: 8px; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+.panel-toggle::before { content: "▸"; color: var(--muted); width: 1em; }
+.panel-toggle[aria-expanded="true"]::before { content: "▾"; }
+.panel-toggle:hover { color: var(--accent); }
+
+/* Native reranking remains visually separate from LLM performance totals. */
+.rerank-section { border-top: 1px solid var(--border); }
+.rerank-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 12px; padding: 12px var(--pad) 0; }
+.rerank-heading h3 { margin: 0; font-size: var(--fs); font-weight: 600; }
+.rerank-model { padding: 10px var(--pad) 0; overflow-wrap: anywhere; font-size: var(--fs-small); color: var(--muted); }
+.rerank-history .live-readings { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.rerank-outcomes { margin: 0 var(--pad) 12px; font-size: var(--fs-small); color: var(--muted); }
+.rerank-outcomes summary { cursor: pointer; padding: 4px 0; }
+.rerank-outcome-list { display: flex; flex-wrap: wrap; gap: 6px 20px; padding: 8px 0; }
+.rerank-histogram { width: 100%; max-width: 560px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.rerank-histogram th { text-align: left; font-weight: 400; }
+.rerank-histogram td { text-align: right; }
+.rerank-histogram th, .rerank-histogram td { padding: 3px 6px; }
+.rerank-failed strong { color: var(--bad); }
+@media (max-width: 900px) { .rerank-history .live-readings { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 480px) { .rerank-history .live-readings { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

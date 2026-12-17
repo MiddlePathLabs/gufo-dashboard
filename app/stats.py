@@ -16,6 +16,7 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
+from . import lora
 from .db import ROLLUP_FIELDS
 
 RANGES_MS: dict[str, int | None] = {
@@ -546,7 +547,7 @@ def diagnostic_requests(
     rows = conn.execute(
         f"""
         WITH ordered AS (
-            SELECT id, completed_at_ms, model, projection, http_status, error_code,
+            SELECT id, completed_at_ms, model, projection, lora, http_status, error_code,
                    prompt_tokens, completion_tokens, draft_tokens, draft_tokens_accepted,
                    cache_hit, context_length, context_used_pct, cache_restore_bytes,
                    cache_restore_ms, cached_tokens, ttft_ms, ttft_source, total_request_ms,
@@ -571,6 +572,7 @@ def diagnostic_requests(
     total = items[0]["total"] if items else 0
     for item in items:
         del item["total"], item["row_number"]
+        item["lora"] = lora.decode(item["lora"])
     return {"total": total, "items": items}
 
 
@@ -578,7 +580,7 @@ def diagnostic_requests(
 
 _REQUEST_LIST_COLS = (
     "id, completed_at_ms, started_at_ms, endpoint, model, is_streaming, is_vision, image_count, projection, "
-    "http_status, error_code, finish_reason, prompt_tokens, cached_tokens, completion_tokens, "
+    "lora, lora_source, http_status, error_code, finish_reason, prompt_tokens, cached_tokens, completion_tokens, "
     "completion_tokens_per_second, total_request_ms, cache_hit, ttft_ms, ttft_source"
 )
 _FILTERS = {
@@ -589,6 +591,7 @@ _FILTERS = {
     "vision": " AND is_vision = 1",
     "streaming": " AND is_streaming = 1",
     "projection": " AND projection = 1",
+    "lora": " AND COALESCE(lora, '[]') != '[]'",
     "cancelled": " AND finish_reason = 'client_cancelled'",
 }
 ACTIVITY_CONTRIBUTORS = {
@@ -696,6 +699,7 @@ def activity(
         [*rq_params, limit + 1],
     ):
         d = dict(r)
+        d["lora"] = lora.decode(d["lora"])
         key = (d["completed_at_ms"], "request", d["id"])
         items.append((key, {"type": "request", "cursor": _cursor(*key), **d}))
 
@@ -740,6 +744,11 @@ def request_detail(conn: sqlite3.Connection, ident: int) -> dict[str, Any] | Non
         d["extra_metrics"] = json.loads(d["extra_metrics"]) if d["extra_metrics"] else {}
     except ValueError:
         d["extra_metrics"] = {}
+    d["lora"] = lora.decode(d["lora"])
+    # Stored 2: the projection port left a natively uncensored model unsteered.
+    d["projection_native"] = d["projection"] == 2
+    if d["projection_native"]:
+        d["projection"] = 0
     for k in ("is_streaming", "is_vision", "projection", "cache_hit"):
         if d.get(k) is not None:
             d[k] = bool(d[k])
@@ -752,6 +761,16 @@ def models(conn: sqlite3.Connection) -> list[str]:
         "UNION SELECT model FROM daily_rollup WHERE model != '' ORDER BY 1"
     ).fetchall()
     return [r[0] for r in rows]
+
+
+def device_losses(conn: sqlite3.Connection, since: int) -> list[dict[str, Any]]:
+    """GPU context losses since `since`, newest first."""
+    rows = conn.execute(
+        "SELECT ts, model, detail FROM events WHERE ts >= ? AND kind = 'device_lost' "
+        "ORDER BY ts DESC LIMIT 50",
+        (since,),
+    )
+    return [dict(r) for r in rows]
 
 
 def events(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, Any]]:
@@ -783,59 +802,108 @@ def speculative(
     return {"range": range_, "model": model, "per_model": out}
 
 
-def projection(
-    conn: sqlite3.Connection, range_: str, model: str | None, now: int
-) -> dict[str, Any]:
-    """Plain versus projected traffic, per model, from retained raw rows.
-
-    Projected means the forwarded body set `"projection": true`; requests
-    that left it unset or set it false count as plain. The daily rollup has
-    no projection dimension, so `all` covers retained rows only.
-    """
-    start, end = resolve_range(range_, now)
-    where, params = _where(start, end, model)
-    groups: dict[tuple[str, bool], dict[str, Any]] = {}
+def _compare(
+    conn: sqlite3.Connection, where: str, params: list[Any], key: str
+) -> dict[tuple[str, Any], dict[str, Any]]:
+    """Counts, rates and medians per (model, value of the SQL expression `key`)."""
+    groups = {
+        (r["model"] or "", r["variant"]): dict(r)
+        for r in conn.execute(
+            f"SELECT model, {key} AS variant, {_AGG_SELECT} "
+            f"FROM request_stats{where} GROUP BY model, variant",
+            params,
+        )
+    }
+    samples: dict[tuple[str, Any], tuple[list[float], list[float]]] = {}
     for r in conn.execute(
-        f"SELECT model, COALESCE(projection, 0) = 1 AS projected, {_AGG_SELECT} "
-        f"FROM request_stats{where} GROUP BY model, projected",
+        f"SELECT model, {key}, ttft_ms, completion_tokens_per_second FROM request_stats{where}",
         params,
-    ).fetchall():
-        groups[(r["model"] or "", bool(r["projected"]))] = dict(r)
-    samples: dict[tuple[str, bool], tuple[list[float], list[float]]] = {}
-    for r in conn.execute(
-        f"SELECT model, COALESCE(projection, 0) = 1, ttft_ms, completion_tokens_per_second "
-        f"FROM request_stats{where}",
-        params,
-    ).fetchall():
-        ttft, dec = samples.setdefault((r[0] or "", bool(r[1])), ([], []))
+    ):
+        ttft, dec = samples.setdefault((r[0] or "", r[1]), ([], []))
         if r[2] is not None:
             ttft.append(r[2])
         if r[3] is not None:
             dec.append(r[3])
-
-    def block(key: tuple[str, bool]) -> dict[str, Any] | None:
-        agg = groups.get(key)
-        if agg is None:
-            return None
-        ttft, dec = samples.get(key, ([], []))
+    out = {}
+    for ident, agg in groups.items():
+        ttft, dec = samples.get(ident, ([], []))
         counts = counts_block(agg)
-        return {
+        out[ident] = {
             **counts,
             **rates_block(agg),
             "generated_avg": _ratio(counts["generated_tokens"], counts["requests"]),
             "ttft_p50_ms": percentile(ttft, 50),
             "decode_tps_p50": percentile(dec, 50),
         }
+    return out
 
-    names = sorted({name for name, _ in groups})
+
+def projection(
+    conn: sqlite3.Connection, range_: str, model: str | None, now: int
+) -> dict[str, Any]:
+    """Plain versus projected traffic, per model, from retained raw rows.
+
+    Projected means the forwarded body set `"projection": true`; requests
+    that left it unset or set it false count as plain. Requests that ran with
+    a text adapter are left out of both (see `lora_variants`), so they never
+    blur the pair. The daily rollup has no projection dimension, so `all`
+    covers retained rows only.
+    """
+    start, end = resolve_range(range_, now)
+    where, params = _where(start, end, model)
+    unadapted = f"{where}{' AND' if where else ' WHERE'} COALESCE(lora, '[]') = '[]'"
+    blocks = _compare(conn, unadapted, params, "COALESCE(projection, 0) = 1")
     return {
         "range": range_,
         "model": model,
         "window_start_ms": _window_start(conn, model) if range_ == "all" else start,
         "per_model": [
-            {"model": name or None, "plain": block((name, False)), "projected": block((name, True))}
-            for name in names
+            {
+                "model": name or None,
+                "plain": blocks.get((name, 0)),
+                "projected": blocks.get((name, 1)),
+            }
+            for name in sorted({name for name, _ in blocks})
         ],
+    }
+
+
+MAX_LORA_VARIANTS = 6
+
+
+def lora_variants(
+    conn: sqlite3.Connection, range_: str, model: str | None, now: int
+) -> dict[str, Any]:
+    """Traffic per adapter selection, for models that ran with any.
+
+    Each variant is one (selection, projected) pair. Those without an adapter
+    come first, plain then projected, followed by the most used selections.
+    Rows with no recorded selection count as running without one.
+    """
+    start, end = resolve_range(range_, now)
+    where, params = _where(start, end, model)
+    blocks = _compare(conn, where, params, "COALESCE(lora, '[]') || (COALESCE(projection, 0) = 1)")
+    per_model = []
+    for name in sorted({name for name, key in blocks if key[:-1] != "[]"}):
+        variants = [
+            {"lora": lora.decode(key[:-1]) or [], "projected": key[-1] == "1", **block}
+            for (owner, key), block in blocks.items()
+            if owner == name
+        ]
+        base = sorted((v for v in variants if not v["lora"]), key=lambda v: v["projected"])
+        adapted = sorted((v for v in variants if v["lora"]), key=lambda v: -v["requests"])
+        per_model.append(
+            {
+                "model": name or None,
+                "variants": base + adapted[:MAX_LORA_VARIANTS],
+                "omitted": max(0, len(adapted) - MAX_LORA_VARIANTS),
+            }
+        )
+    return {
+        "range": range_,
+        "model": model,
+        "window_start_ms": _window_start(conn, model) if range_ == "all" else start,
+        "per_model": per_model,
     }
 
 

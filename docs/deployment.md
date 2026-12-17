@@ -102,7 +102,9 @@ must be 3.12 or later. CI exercises 3.12, 3.13, and 3.14.
 | `DASHBOARD_HOST` | `0.0.0.0` | Listen address; use `127.0.0.1` for local-only host-network or Python runs |
 | `DASHBOARD_PORT` | `8081` | Listen port, 1–65535 |
 | `PROJECTION_MODEL_SUFFIX` | `-projection` | Appended to model ids listed on the projection port and stripped from requests there; empty lists the plain ids. At most 64 characters, no spaces, `/`, `?` or `#` |
+| `PROJECTION_NATIVE_MODELS` | empty | Comma-separated served model ids that load no projection vector because their weights need none. The projection port sends them `"projection": false`, adds `x-gufo-dashboard-projection: native` to the response and records the request as native. An explicit `"projection": true` is still forwarded |
 | `PROJECTION_PORT` | empty (off) | Optional second listen port whose Chat Completions default to `"projection": true`; while set, the main port instead pins `"projection": false` on them. Must differ from `DASHBOARD_PORT`. Needs a Gufo build with residual projection, not yet in upstream Gufo. See the README's projection port section |
+| `LORA_MODEL_ALIASES` | Empty | JSON object of extra model ids on the main port, each a served model plus a text adapter selection: `{"alias": {"model": "served-id", "lora": [{"id": 0, "scale": 1}]}}`. See the README's LoRA section |
 | `DASHBOARD_ALLOWED_HOSTS` | `localhost` | Comma-separated exact hostnames accepted in requests; IP literals are always accepted |
 | `CAPTURE_CONTENT` | `false` | Opt-in latest-user/visible-answer text capture; restart to change |
 | `CONTENT_RETENTION_DAYS` | `7` | Positive text retention window, independent of metrics |
@@ -215,7 +217,8 @@ process per database. Gufo 0.4.0 is flagged "DO NOT USE" upstream because of a
 tool-calling regression fixed in 0.5.0; run Gufo 0.5.0 or later (0.18.0 is the
 verified version). On startup, schema version 2 adds the content table to
 version-1 databases, and version 3 adds the nullable `projection` column to
-`request_stats`, both while preserving existing statistics. No previous transcript
+`request_stats`, version 4 the rerank intervals, and version 5 the nullable
+`lora` and `lora_source` columns, all while preserving existing statistics. No previous transcript
 text is reconstructed. Startup rejects unsupported schema versions or missing
 required columns before changing the schema. Back up the database and use a
 compatible release or a new `DATABASE_PATH` if this check fails. Do not edit the
@@ -250,13 +253,18 @@ Gufo 0.4.0 through 0.18.0. It parses both the pre-0.13 startup events and the
 merged `component-cache-v1` line (Gufo 0.13+), including the prepared backing,
 and reuses the previous snapshot's config when the startup line has scrolled
 out of the retained log window. It does not mount the Docker socket or raw logs into
-the dashboard. Existing HTTP metrics need no log access. Choose the same Gufo
-instance that `GUFO_BASE_URL` points to.
+the dashboard. Existing HTTP metrics need no log access.
+
+`--container auto` follows the most recently started container that runs
+`gufo serve`, so switching models or container names needs no change here. The
+Cache panel names the server it describes. Give a container name instead to pin
+one. In auto mode every running Gufo server is also checked for GPU context
+losses, which reach Activity and the Engine panel with the time Gufo logged.
 
 From the source checkout, test a single snapshot:
 
 ```bash
-python3 scripts/observe_gufo_cache.py --container gufo --output data/gufo-cache-state.json
+python3 scripts/observe_gufo_cache.py --container auto --output data/gufo-cache-state.json
 ```
 
 The host user must already have access to Docker. The script uses only Python’s
@@ -276,7 +284,7 @@ Create `~/.config/gufo-dashboard/cache-observer.env` with absolute paths:
 
 ```dotenv
 GUFO_CACHE_OBSERVER_SCRIPT=/absolute/checkout/scripts/observe_gufo_cache.py
-GUFO_CONTAINER=gufo
+GUFO_CONTAINER=auto
 GUFO_CACHE_OUTPUT=/absolute/checkout/data/gufo-cache-state.json
 ```
 
@@ -295,7 +303,8 @@ lifetime depends on the machine’s existing login/linger configuration. Check
 setting. Observations become unavailable after 30 seconds without a successful
 refresh, or when the container is stopped. Log replay is bounded to the last
 20,000 lines per tick; counts cover that retained window and reset with a new
-container. They are not all-time eviction counters.
+container. They are not all-time eviction counters. When the startup lines have
+scrolled out, the cache budgets are read from the first ten minutes of the run.
 
 Keep Gufo’s default `info` level (or `debug`) for capacity startup lines and disk
 LRU events. `warn` hides those INFO diagnostics; `error` also hides RAM eviction

@@ -10,8 +10,12 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Container, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .lora import LoraAlias
 
 INT_MAX = 2**63 - 1
 _STR_RE = re.compile(r"^[A-Za-z0-9_.:/-]+$")
@@ -29,6 +33,11 @@ RECORDED_ENDPOINTS: dict[str, str] = {
 INJECTABLE = {"chat", "completions"}
 # Endpoints whose Gufo parser reads the per-request "projection" field.
 PROJECTABLE = {"chat"}
+# Endpoints whose Gufo parser reads the per-request "lora" field. Messages
+# ignores it and always runs with the server's defaults.
+LORA_SELECTABLE = {"chat", "completions", "responses", "native"}
+MAX_ADAPTERS = 64
+LORA_SCALE_LIMIT = 1000.0
 IMAGE_PART_TYPES = {"image_url", "input_image", "image"}
 
 
@@ -118,6 +127,14 @@ class RequestInfo:
     usage_requested: bool = False  # caller asked for include_usage itself
     injected: bool = False  # we added include_usage and must strip the event
     projection: bool | None = None  # the forwarded body's "projection" value
+    # Projection port, model in PROJECTION_NATIVE_MODELS: "projection": false
+    # was added instead of true (the model is uncensored in its weights).
+    native: bool = False
+    # The request's own adapter selection (app/lora.py), and where it came
+    # from: "request", "alias", or "invalid" for a list Gufo will refuse.
+    # Both None: the server's default adapters apply.
+    lora: list[dict[str, Any]] | None = None
+    lora_source: str | None = None
     body: bytes = b""
 
 
@@ -135,6 +152,33 @@ def _count_images(node: Any, depth: int = 0) -> int:
     return 0
 
 
+def parse_lora(value: Any) -> list[dict[str, Any]] | None:
+    """A well-formed, non-empty "lora" selection as sent, or None.
+
+    Mirrors what Gufo accepts, so a malformed list is never recorded as if it
+    had been applied. Whether an id is registered is Gufo's to decide.
+    """
+    if not isinstance(value, list) or not 0 < len(value) <= MAX_ADAPTERS:
+        return None
+    out: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for item in value:
+        if not isinstance(item, dict):
+            return None
+        ident, scale = item.get("id"), item.get("scale")
+        if type(ident) is not int or ident < 0 or ident in seen:
+            return None
+        if isinstance(scale, bool) or not isinstance(scale, int | float):
+            return None
+        if abs(scale) > LORA_SCALE_LIMIT or not math.isfinite(scale):
+            return None
+        seen.add(ident)
+        # Gufo lists scales as 32-bit floats (0.8 reads 0.800000012): round, so
+        # one selection is one value however it was made.
+        out.append({"id": ident, "scale": float(f"{scale:.6g}")})
+    return out
+
+
 def strip_model_suffix(model: str, suffix: str) -> str:
     """The served model id behind a projection-port alias, if it is one."""
     if suffix and model.endswith(suffix) and len(model) > len(suffix):
@@ -149,17 +193,27 @@ def analyze_request(
     default_projection: bool = False,
     force_projection_off: bool = False,
     model_suffix: str = "",
+    native_models: Container[str] = (),
+    default_model: str | None = None,
+    lora_aliases: Mapping[str, LoraAlias] | None = None,
 ) -> RequestInfo:
     """Parse the request JSON once; decide on usage and projection injection.
 
-    Only `stream`, `stream_options`, `projection`, `model` and image parts are
-    looked at. With `default_projection`, a chat request without a
+    Only `stream`, `stream_options`, `projection`, `lora`, `model` and image
+    parts are looked at. With `default_projection`, a chat request without a
     `projection` field gets `"projection": true`, and a `model` ending in
     `model_suffix` (the projection port's alias) is forwarded without it.
     With `force_projection_off` (the plain port of a projection split), such a
     request instead gets `"projection": false`, so a Gufo started with
-    `--projection-default-on` cannot steer it. The parsed object is dropped
-    before returning.
+    `--projection-default-on` cannot steer it. With `default_projection`, a
+    request whose served model (the unaliased `model`, or `default_model`
+    when it names none, as Gufo then serves its primary model) is in
+    `native_models` gets `"projection": false` instead and is marked
+    `native`: such a model is uncensored in its weights and loads no
+    projection vector, so Gufo would refuse `true`. An explicit `true` is
+    still forwarded as sent. A `model` in `lora_aliases` is forwarded as the
+    served model with the alias's adapters, unless the request lists its own.
+    The parsed object is dropped before returning.
     """
     info = RequestInfo(kind=kind, body=body)
     try:
@@ -173,6 +227,9 @@ def analyze_request(
     info.image_count = _count_images(obj.get("messages")) + _count_images(obj.get("input"))
     projection = obj.get("projection")
     info.projection = projection if isinstance(projection, bool) else None
+    if kind in LORA_SELECTABLE and obj.get("lora") not in (None, []):
+        info.lora = parse_lora(obj["lora"])
+        info.lora_source = "request" if info.lora is not None else "invalid"
 
     inject_usage = False
     if kind in INJECTABLE and info.is_streaming:
@@ -186,16 +243,25 @@ def analyze_request(
                 new_so["include_usage"] = True
                 obj["stream_options"] = new_so
                 inject_usage = True
-    inject_projection = (
-        projection is None and kind in PROJECTABLE and (default_projection or force_projection_off)
-    )
-    if inject_projection:
-        obj["projection"] = default_projection
     alias = obj.get("model")
     served = strip_model_suffix(alias, model_suffix) if isinstance(alias, str) else alias
+    lora_alias = lora_aliases.get(served) if lora_aliases and isinstance(served, str) else None
+    if lora_alias is not None and kind in LORA_SELECTABLE:
+        served = lora_alias.model
+        if info.lora_source is None:
+            obj["lora"] = lora_alias.entries()
+    else:
+        lora_alias = None
     unalias = served != alias
     if unalias:
         obj["model"] = served
+    inject_projection = (
+        projection is None and kind in PROJECTABLE and (default_projection or force_projection_off)
+    )
+    resolved = served if isinstance(served, str) and served else default_model
+    native = inject_projection and default_projection and resolved in native_models
+    if inject_projection:
+        obj["projection"] = default_projection and not native
     if inject_usage or inject_projection or unalias:
         try:
             info.body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -205,9 +271,12 @@ def analyze_request(
         else:
             info.injected = inject_usage
             if inject_projection:
-                info.projection = default_projection
+                info.projection = obj["projection"]
+                info.native = bool(native)
             if unalias:
                 info.model = as_str(obj["model"], 128)
+            if lora_alias is not None and info.lora_source is None:
+                info.lora, info.lora_source = lora_alias.entries(), "alias"
     return info
 
 
@@ -242,7 +311,7 @@ GUFO_COLUMN_KEYS = {
 }
 
 
-def normalize_usage(usage: Any, timings: Any, *, reasoning: bool = False) -> dict[str, Any]:
+def normalize_usage(usage: Any, timings: Any) -> dict[str, Any]:
     """Map usage / usage.gufo / timings to record columns.
 
     Precedence usage.gufo > usage > timings. Only non-null values are
@@ -291,10 +360,12 @@ def normalize_usage(usage: Any, timings: Any, *, reasoning: bool = False) -> dic
         r[key] = as_int(g.get(key))
     for key in _GUFO_FLOAT:
         r[key] = as_float(g.get(key))
-    if reasoning:
-        r["reasoning_tokens"] = as_int(
-            _dict(u.get("output_tokens_details")).get("reasoning_tokens")
-        )
+    # Chat Completions: usage.completion_tokens_details (Gufo reports it since
+    # the reasoning-channel models); Responses: usage.output_tokens_details.
+    r["reasoning_tokens"] = _first(
+        as_int(_dict(u.get("completion_tokens_details")).get("reasoning_tokens")),
+        as_int(_dict(u.get("output_tokens_details")).get("reasoning_tokens")),
+    )
 
     extra: dict[str, int | float | bool] = {}
     for key, value in g.items():
@@ -350,7 +421,7 @@ def extract_chat(obj: Any) -> dict[str, Any]:
 def extract_responses(obj: Any) -> dict[str, Any]:
     """Responses API `response` object (non-stream body or terminal event)."""
     o = _dict(obj)
-    r = normalize_usage(o.get("usage"), o.get("timings"), reasoning=True)
+    r = normalize_usage(o.get("usage"), o.get("timings"))
     status = as_str(o.get("status"))
     reason = as_str(_dict(o.get("incomplete_details")).get("reason"))
     if status:
@@ -559,6 +630,8 @@ RECORD_COLUMNS = (
     "is_vision",
     "image_count",
     "projection",
+    "lora",
+    "lora_source",
     "http_status",
     "error_code",
     "finish_reason",
@@ -599,6 +672,19 @@ RECORD_COLUMNS = (
 )
 
 
+_TTFT_TIMING = re.compile(r"(?:^|,)\s*ttft\s*;\s*dur=(\d{1,12}(?:\.\d{1,9})?)\s*(?=[,;]|$)")
+
+
+def server_timing_ttft(header: str | None) -> float | None:
+    """Gufo's TTFT from the Server-Timing header of a non-streamed reply.
+
+    Responses, Messages and Completions carry it nowhere else. Zero means no
+    token was produced.
+    """
+    match = _TTFT_TIMING.search(header or "")
+    return (float(match[1]) or None) if match else None
+
+
 def _rate(tokens: int | None, ms: float | None, reported: float | None) -> float | None:
     """tokens/s with the zero-work rule: no tokens -> null, never 0."""
     if tokens is None or tokens <= 0:
@@ -617,7 +703,9 @@ def finalize_record(
     request_model: str | None,
     is_streaming: bool,
     image_count: int,
-    projection: bool | None = None,
+    projection: bool | int | None = None,  # 2: native passthrough
+    lora: str | None = None,
+    lora_source: str | None = None,
     http_status: int,
     gufo_request_id: str | None,
     started_at_ms: int,
@@ -648,6 +736,8 @@ def finalize_record(
         is_vision=image_count > 0,
         image_count=image_count,
         projection=projection,
+        lora=lora,
+        lora_source=lora_source,
         http_status=http_status,
         proxy_ttfb_ms=proxy_ttfb_ms,
         proxy_first_token_ms=proxy_first_token_ms if is_streaming else None,

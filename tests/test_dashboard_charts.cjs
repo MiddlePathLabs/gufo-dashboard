@@ -422,3 +422,24 @@ test('test panel offers every serving model and keeps the pick while it serves',
   render({online: false, model: null});
   assert.equal(get('test-send').disabled, true);
 });
+
+const loraSource = appScript.slice(appScript.indexOf('  const adapterName ='), appScript.indexOf('  // Shown only to operators who use adapters'))
+  + appScript.slice(appScript.indexOf('  function testLoraChoices('), appScript.indexOf('  function renderTestLora('));
+const loraUi = runInNewContext(loraSource + '\n({loraText, loraEngines, testLoraChoices})', {});
+
+test('adapter text names each file and scale, and says when none applied', () => {
+  assert.equal(loraUi.loraText([]), 'Off (stock)');
+  assert.equal(loraUi.loraText([{id: 0, name: 'edit.gguf', scale: 1.5}, {id: 3, name: null, scale: 1}]), 'edit ×1.5 + adapter 3 ×1');
+});
+
+test('the test panel offers defaults, stock, each adapter and main-port aliases', () => {
+  const status = {
+    online: true, model: 'solo', per_model: {}, lora_adapters: [{id: 0, name: 'edit.gguf', scale: 0}],
+    lora_aliases: [{id: 'styled', model: 'solo'}, {id: 'else', model: 'other'}], listener: {projection: false},
+  };
+  const choices = loraUi.testLoraChoices(status, 'solo');
+  assert.equal(choices.map((c) => c.label).join('|'), 'Server default|Off · stock|edit ×1|Alias styled');
+  assert.equal(JSON.stringify(choices.map((c) => c.body)), JSON.stringify([{}, {lora: [{id: 0, scale: 0}]}, {lora: [{id: 0, scale: 1}]}, {model: 'styled'}]));
+  assert.ok(!loraUi.testLoraChoices({...status, listener: {projection: true}}, 'solo').some((c) => c.label.startsWith('Alias')));
+  assert.equal(loraUi.testLoraChoices({online: true, model: 'solo', lora_adapters: []}, 'solo').length, 0);
+});

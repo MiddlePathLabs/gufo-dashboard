@@ -32,6 +32,9 @@
     updatingSelection: false,
     testPending: false,
     testModel: null,
+    loraDrafts: {}, // per model: unsaved default scales by adapter id
+    loraNotices: {},
+    loraSaving: null,
     contextInfo: null,
     contextRequesting: false,
     contextError: "",
@@ -166,6 +169,7 @@
 
   // Both listeners serve this page from one database: label which one this
   // is, and offer the other's URL, so :8081 and :8082 never look alike.
+  let spec = null, cache = null, projection = null, loraStats = null; // insight data
   let listenerKey = "";
   function renderListener(l) {
     const key = JSON.stringify(l || {});
@@ -202,6 +206,121 @@
     document.title = projected ? `Gufo Dashboard · Projection :${location.port}` : "Gufo Dashboard";
     const fill = projected ? "%23c08cff" : "%236aa9ff";
     $("favicon").href = `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='9' width='3' height='6' fill='${fill}'/%3E%3Crect x='6.5' y='5' width='3' height='10' fill='${fill}'/%3E%3Crect x='12' y='1' width='3' height='14' fill='${fill}'/%3E%3C/svg%3E`;
+  }
+
+  // --------------------------------------------------------- text adapters
+  // LoRA files and steering vectors a Gufo server registered at start-up,
+  // next to (not instead of) the projection port.
+  const adapterName = (a) => a.name ? a.name.replace(/\.gguf$/i, "") : `adapter ${a.id}`;
+  const loraText = (list) => list.length ? list.map((a) => `${adapterName(a)} ×${a.scale}`).join(" + ") : "Off (stock)";
+  const LORA_SOURCE = { request: "set by the request", alias: "model alias", default: "server default" };
+
+  function loraEngines(s) {
+    const engines = Object.keys(s?.per_model || {}).length ? Object.entries(s.per_model) : s?.online && s.model ? [[s.model, s]] : [];
+    return engines.filter(([, e]) => e.lora_adapters?.length).map(([model, e]) => ({ model, adapters: e.lora_adapters }));
+  }
+
+  // Shown only to operators who use adapters now or have history with them.
+  function syncLoraVisibility() {
+    const enabled = loraEngines(state.status).length > 0 || !!state.status?.lora_aliases?.length || !!loraStats?.per_model.length;
+    for (const [box, attr, fallback] of [["insight-tabs", "tab", "spec"], ["feed-filter", "filter", "all"]]) {
+      const btn = $(box).querySelector(`[data-${attr}="lora"]`);
+      btn.hidden = !enabled;
+      if (!enabled && loraStats && btn.classList.contains("on")) $(box).querySelector(`[data-${attr}="${fallback}"]`).click();
+    }
+  }
+
+  let loraKey = "";
+  function renderLoraControls(s) {
+    const engines = loraEngines(s);
+    // Unsaved edits survive refreshes, but not a change of registered adapters.
+    for (const model of Object.keys(state.loraDrafts)) {
+      const ids = engines.find((e) => e.model === model)?.adapters.map((a) => String(a.id)) || [];
+      if (Object.keys(state.loraDrafts[model]).some((id) => !ids.includes(id))) delete state.loraDrafts[model];
+    }
+    const key = JSON.stringify([engines, state.loraSaving, state.loraNotices, s.listener?.projection_port]);
+    if (key === loraKey) return;
+    loraKey = key;
+    const box = $("lora-controls");
+    const focused = box.contains(document.activeElement) ? document.activeElement.id : "";
+    box.hidden = !engines.length;
+    box.innerHTML = engines.map(({ model, adapters }, m) => {
+      const draft = state.loraDrafts[model] || {};
+      const saving = state.loraSaving === model;
+      const active = adapters.some((a) => a.scale !== 0);
+      return `<section data-model="${esc(model)}"><div class="context-head"><strong>Default LoRA adapters</strong><span class="muted">${engines.length > 1 ? esc(model) : active ? "On" : "Off"}</span></div>`
+        + adapters.map((a) => `<div class="lora-row"><label class="lora-name" for="lora-${m}-${a.id}" title="${esc(adapterName(a))}">${esc(adapterName(a))}</label>`
+          + `${a.kind === "lora" ? "" : `<span class="badge" title="Steering vector: ${esc(a.kind)}">${esc(a.kind)}</span>`}`
+          + `<input id="lora-${m}-${a.id}" data-id="${a.id}" type="number" step="0.1" min="-1000" max="1000" aria-label="Default scale of ${esc(adapterName(a))}" value="${esc(draft[a.id] ?? a.scale)}"${saving ? " disabled" : ""}></div>`).join("")
+        + `<div class="lora-actions"><button type="button" class="btn" data-lora="save"${saving || !Object.keys(draft).length ? " disabled" : ""}>${saving ? "Applying…" : "Apply scales"}</button>`
+        + `<button type="button" class="btn" data-lora="off"${saving || !active ? " disabled" : ""}>Turn all off</button></div>`
+        + `<p class="note${state.loraNotices[model] ? " warn" : ""}" role="status">${esc(state.loraNotices[model] || `Applies to every request without its own "lora" list, until Gufo restarts. 0 = off.${s.listener?.projection_port ? " On the projection port it adds to projection." : ""}`)}</p></section>`;
+    }).join("");
+    if (focused) $(focused)?.focus();
+  }
+  $("lora-controls").addEventListener("input", (event) => {
+    const section = event.target.closest("[data-model]");
+    if (!section || !event.target.dataset.id) return;
+    (state.loraDrafts[section.dataset.model] ||= {})[event.target.dataset.id] = event.target.value;
+    section.querySelector('[data-lora="save"]').disabled = false;
+  });
+  $("lora-controls").addEventListener("click", async (event) => {
+    const action = event.target.dataset.lora;
+    const model = event.target.closest("[data-model]")?.dataset.model;
+    const engine = loraEngines(state.status).find((e) => e.model === model);
+    if (!action || !engine || state.loraSaving) return;
+    const draft = action === "off" ? {} : state.loraDrafts[model] || {};
+    const scales = engine.adapters.map((a) => ({ id: a.id, scale: action === "off" ? 0 : Number(draft[a.id] ?? a.scale) }));
+    if (scales.some((a) => !Number.isFinite(a.scale) || String(draft[a.id] ?? "0").trim() === "")) {
+      state.loraNotices[model] = "Enter a number for every scale.";
+      renderLoraControls(state.status);
+      return;
+    }
+    state.loraSaving = model;
+    delete state.loraNotices[model];
+    renderLoraControls(state.status);
+    try {
+      const response = await fetch("/api/lora-adapters", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model, adapters: scales }),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(body.detail || `HTTP ${response.status}`);
+      delete state.loraDrafts[model];
+    } catch (error) {
+      state.loraNotices[model] = `Scales not applied: ${error.message}`;
+    } finally {
+      state.loraSaving = null;
+      loraKey = "";
+      await refreshStatus();
+    }
+  });
+
+  // What the test panel can ask for: the defaults, stock, one adapter, or an alias.
+  function testLoraChoices(s, model) {
+    const adapters = loraEngines(s).find((e) => e.model === model)?.adapters || [];
+    const aliases = s.listener?.projection ? [] : (s.lora_aliases || []).filter((a) => a.model === model); // main port only
+    if (!adapters.length && !aliases.length) return [];
+    return [
+      { label: "Server default", body: {} },
+      ...(adapters.length ? [{ label: "Off · stock", body: { lora: [{ id: adapters[0].id, scale: 0 }] } }] : []),
+      ...adapters.map((a) => {
+        const scale = a.scale || 1;
+        return { label: `${adapterName(a)} ×${scale}`, body: { lora: [{ id: a.id, scale }] } };
+      }),
+      ...aliases.map((a) => ({ label: `Alias ${a.id}`, body: { model: a.id } })),
+    ];
+  }
+  function renderTestLora(s) {
+    const choices = testLoraChoices(s, state.testModel);
+    const select = $("test-lora");
+    $("test-lora-wrap").hidden = !choices.length;
+    const key = JSON.stringify([state.testModel, choices.map((c) => c.label)]);
+    if (select.dataset.key === key) return;
+    const picked = select.selectedOptions[0]?.textContent;
+    select.dataset.key = key;
+    select.replaceChildren(...choices.map((c, i) => new Option(c.label, String(i))));
+    select.value = String(Math.max(0, choices.findIndex((c) => c.label === picked)));
   }
 
   // Model scope, availability and warning thresholds share one definition per view.
@@ -280,7 +399,16 @@
     $("cur-model").textContent = serving.length > 1 ? serving.join(" + ") : s.model || DASH;
     $("cur-model").title = serving.length > 1 ? serving.join(" + ") : s.model || "";
     $("gufo-version").textContent = s.gufo_version || DASH;
-    $("cur-ctx").textContent = isNum(s.context_length) ? fInt(s.context_length) : DASH;
+    if (serving.length > 1) {
+      // One context per served model, in the same order as the model list.
+      const contexts = state.contextInfo?.model_contexts || {};
+      const tokens = serving.map((model) => contexts[model] ?? s.per_model[model]?.context_length);
+      $("cur-ctx").textContent = tokens.map((t) => isNum(t) ? contextLabel(t) : DASH).join(" + ");
+      $("cur-ctx").title = serving.map((model, i) => `${model}: ${isNum(tokens[i]) ? fInt(tokens[i]) : "unknown"} tokens`).join("\n");
+    } else {
+      $("cur-ctx").textContent = isNum(s.context_length) ? fInt(s.context_length) : DASH;
+      $("cur-ctx").title = "";
+    }
     $("ready-for").textContent = isNum(s.observed_ready_ms) ? fDur(s.observed_ready_ms) : DASH;
     renderListener(s.listener);
     $("live-processing").textContent = fInt(live.upstream_requests?.processing);
@@ -300,7 +428,11 @@
         + `<div><span>Prefill gauge</span><strong>${rate(engine.gauges?.last_request_prefill_tps)}</strong></div>`
         + `<div><span>Decode gauge</span><strong>${rate(engine.gauges?.last_request_decode_tps)}</strong></div></div></section>`;
     }).join("") : "";
+    renderGpuLosses(s.device_losses);
     renderTestModels(s);
+    renderTestLora(s);
+    renderLoraControls(s);
+    syncLoraVisibility();
     renderContextControls();
 
     const inf = s.in_flight || { count: 0, items: [] };
@@ -321,6 +453,52 @@
       $("c-inflight-sub").textContent = `Prefill: ${fCompact(p.cache)} cached / ${fCompact(p.processed)} processed / ${fCompact(p.total)} total`;
     }
     if (state.insight === "gufo" || state.insight === "cache") renderInsights();
+  }
+
+  function sessionRowHtml(s) {
+    const now = s.current, total = s.since_start;
+    const rate = (v) => isNum(v) ? ` at ${fTps(v)} tok/s` : "";
+    const phase = now ? now.phase : "idle";
+    const pct = now && now.phase === "prefill" && now.prompt_tokens > 0 ? (v) => Math.min(100, (100 * v) / now.prompt_tokens) : null;
+    let doing = "";
+    if (now) {
+      const context = isNum(now.context_used_pct) ? ` · ${now.context_used_pct < 1 ? "<1" : Math.round(now.context_used_pct)}% of context` : "";
+      doing = now.phase === "generating"
+        ? `${fCompact(now.generated_tokens)} generated${rate(now.decode_tps)} · ${fCompact(now.prompt_tokens)} prompt${context}`
+        : `${fCompact(now.prompt_done_tokens)} of ${fCompact(now.prompt_tokens)} prompt tokens${now.cached_tokens ? ` (${fCompact(now.cached_tokens)} cached)` : ""}${rate(now.prefill_tps)}${context}`;
+    }
+    const bar = pct
+      ? `<div class="prefill-bar" role="img" aria-label="Prompt ${Math.round(pct(now.prompt_done_tokens))}% processed"><span class="prefill-cached" style="width:${pct(now.cached_tokens).toFixed(1)}%"></span><span class="prefill-done" style="width:${Math.max(0, pct(now.prompt_done_tokens) - pct(now.cached_tokens)).toFixed(1)}%"></span></div>`
+      : "";
+    const used = total && (total.prompt_tokens || total.generated_tokens);
+    const since = !total ? "" : used
+      ? `Total: ${fCompact(total.prompt_tokens)} prompt${rate(total.prefill_tps)} · ${fCompact(total.generated_tokens)} generated${rate(total.decode_tps)}`
+      : now ? "" : "Not used since Gufo started";
+    return `<div class="session-row"><span class="session-id">${fInt(s.id)}</span><span class="phase-pill phase-${phase}">${phase}</span><div>`
+      + (doing ? `<div class="session-now">${doing}</div>${bar}` : "")
+      + (since ? `<div class="session-total">${since}</div>` : "") + `</div></div>`;
+  }
+  function renderSessions(engines) {
+    const shown = (engines || []).filter((e) => e.sessions?.length);
+    const el = $("live-sessions");
+    el.hidden = !shown.length;
+    el.title = "Gufo's processing sessions, for every client including those that bypass this dashboard. A session is a processing slot, not a conversation: one chat can move between them. Totals count since Gufo started and exclude prompt tokens reused from cache.";
+    el.innerHTML = shown.map((e) => {
+      const busy = e.sessions.filter((s) => s.current).length;
+      return `<h3>Sessions${shown.length > 1 ? ` · ${esc(e.model || "unknown model")}` : ""} <span class="muted">${busy} of ${e.sessions.length} busy</span></h3>`
+        + e.sessions.map(sessionRowHtml).join("");
+    }).join("");
+  }
+
+  const LOSS_TEXT = { stalled: "generation stalled", context_lost: "context lost" };
+  function renderGpuLosses(losses) {
+    const el = $("gpu-losses");
+    el.hidden = !losses?.length;
+    if (el.hidden) return;
+    const last = losses[0];
+    el.textContent = `GPU lost ${losses.length === 1 ? "once" : `${losses.length} times`} in the last 7 days. `
+      + `Last: ${fDateTime(last.ts)}${last.model ? `, ${last.model}` : ""}${LOSS_TEXT[last.detail] ? ` (${LOSS_TEXT[last.detail]})` : ""}.`;
+    el.title = "Gufo stops and needs a restart when its GPU context dies or generation stalls. Requests running at that moment fail.";
   }
 
   // One fixed-height row per request: age, phase, a one-line prompt preview and its context.
@@ -442,7 +620,8 @@
     "Error code": "Validated upstream or proxy error identifier. Raw upstream error messages are not stored.",
     "Finish reason": "Why generation ended, such as stop, length, or client_cancelled. Responses API entries can include terminal status and incomplete reason.",
     "Streaming": "Whether this request requested a streamed response rather than one buffered response.",
-    "Projection": "Whether the forwarded request set Gufo's runtime residual projection (\"projection\": true). Requests on the dashboard's projection port get it added unless they set the field themselves. Unset means the server default applied.",
+    "Projection": "Whether the forwarded request set Gufo's runtime residual projection (\"projection\": true). Requests on the dashboard's projection port get it added unless they set the field themselves. Native means the projection port sent \"projection\": false because the model is uncensored in its weights (PROJECTION_NATIVE_MODELS). Unset means the server default applied.",
+    "LoRA": "Text adapters (LoRA files or steering vectors) this request ran with, and who chose them: the request's own \"lora\" list, a model alias, or the server's default scales as last polled. Independent of projection.",
     "Vision / images": "Whether image inputs were detected in the request and how many image references were counted. This does not measure image tokens or prove the model accepted the images.",
     "TTFT source": "gufo means server-reported time to first token; proxy_stream means proxy-measured first non-empty streamed text or reasoning delta. Missing means no TTFT measurement was available.",
     "Prompt": "Reported total input tokens for this request, including cached tokens.",
@@ -477,10 +656,10 @@
     "Context used": "Reported prompt plus generated tokens divided by the model's configured context length. This is a token estimate, not KV memory utilization.",
   };
   const LIVE_HELP = {
-    engine: "Processing and queued are Gufo-wide values from /metrics. The prefill and decode gauges report the engine's latest rate and may read zero while idle. They are not selected-range averages. A dash means the engine did not provide the reading.",
+    engine: "Processing and queued are Gufo-wide values from /metrics. The prefill and decode gauges report the engine's latest rate and may read zero while idle. They are not selected-range averages. A dash means the engine did not provide the reading. Sessions are Gufo's processing slots, not conversations; their live readings and totals since Gufo started include traffic sent directly to Gufo and are not stored.",
     host: "CPU and RAM come from Linux /proc. AMD GPU busy, VRAM, and GTT come from /sys/class/drm when accessible to the dashboard process. Values are current snapshots and are not stored. A dash means unavailable.",
     active: "Requests currently open through this dashboard proxy. Traffic sent directly to Gufo is not listed here.",
-    test: "Sends one non-streaming Chat Completions request through this dashboard proxy using the current model, or the one picked when several are serving. Projection Off sends an explicit projection:false; On sends projection:true. Either works on this page's port. The request appears in Activity. If Gufo requires a client API key, use your normal client instead.",
+    test: "Sends one non-streaming Chat Completions request through this dashboard proxy using the current model, or the one picked when several are serving. Projection Off sends an explicit projection:false; On sends projection:true. Either works on this page's port. With text adapters registered, LoRA picks the server's defaults, none, one adapter, or a model alias. The request appears in Activity. If Gufo requires a client API key, use your normal client instead.",
   };
   document.querySelectorAll("[data-help]").forEach((button) => button.addEventListener("click", () => {
     $("help-heading").textContent = button.closest(".panel")?.querySelector("h2")?.textContent || "Metric help";
@@ -502,6 +681,7 @@
       else button.removeAttribute("aria-current");
     });
     if (refresh && changed && view === "history") refreshData();
+    if (refresh && changed && view === "live") refreshSessions();
   }
   document.querySelectorAll(".view-nav button").forEach((button) => button.addEventListener("click", () => showView(button.dataset.view)));
   showView(state.view, { refresh: false });
@@ -794,6 +974,21 @@
   }
   $("test-model-select").addEventListener("change", () => {
     state.testModel = $("test-model-select").value || null;
+    if (state.status) renderTestLora(state.status);
+  });
+
+  // The test panel starts collapsed; its open state is remembered per browser.
+  function setTestOpen(open) {
+    $("test-toggle").setAttribute("aria-expanded", String(open));
+    $("test-body").hidden = !open;
+    $("test-toggle").closest(".test-panel").classList.toggle("collapsed", !open);
+    store.set("testOpen", open ? "1" : "0");
+  }
+  setTestOpen(store.get("testOpen", "0") === "1");
+  $("test-toggle").addEventListener("click", () => {
+    const open = $("test-toggle").getAttribute("aria-expanded") !== "true";
+    setTestOpen(open);
+    if (open) $("test-prompt").focus();
   });
 
   $("test-form").addEventListener("submit", async (event) => {
@@ -804,21 +999,23 @@
     if (!prompt) return;
     if (state.testPending) return;
     const projected = !$("test-mode-wrap").hidden && $("test-mode").value === "projected";
+    const choice = $("test-lora-wrap").hidden ? null : testLoraChoices(state.status, model)[Number($("test-lora").value)];
+    const mode = `${projected ? "projected" : "plain"}${choice ? ` · LoRA: ${choice.label}` : ""}`;
     const send = $("test-send");
     state.testPending = true;
     send.disabled = true;
-    $("test-result").textContent = `Waiting for ${model} · projection ${projected ? "on" : "off"}…`;
+    $("test-result").textContent = `Waiting for ${model} · ${mode}…`;
     try {
       const response = await fetch("/v1/chat/completions", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model, messages: [{ role: "user", content: prompt }], stream: false, max_tokens: 256, projection: projected }),
+        body: JSON.stringify({ model, messages: [{ role: "user", content: prompt }], stream: false, max_tokens: 256, projection: projected, ...choice?.body }),
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error?.message || body.detail || `HTTP ${response.status}`);
       const content = body.choices?.[0]?.message?.content;
-      $("test-result").textContent = `${model} · ${projected ? "projected" : "plain"} response\n\n${typeof content === "string" ? content : "Gufo returned no text response."}`;
+      $("test-result").textContent = `${model} · ${mode} response\n\n${typeof content === "string" ? content : "Gufo returned no text response."}`;
     } catch (error) {
-      $("test-result").textContent = `${model} · ${projected ? "projected" : "plain"} test failed: ${error.message}`;
+      $("test-result").textContent = `${model} · ${mode} test failed: ${error.message}`;
     } finally {
       state.testPending = false;
       send.disabled = !state.status?.online || !state.testModel;
@@ -1216,7 +1413,6 @@
   });
 
   // ---------------------------------------------------------------- insights
-  let spec = null, cache = null, projection = null;
   function kvRows(rows) {
     return `<table class="kvt">${rows.map(([k, v, title]) => {
       const help = title || statHelp(k);
@@ -1243,6 +1439,8 @@
     if (!p?.available) return heading + '<p class="note">Cache diagnostics unavailable' + (p?.status === "stale" ? " (observer stale)." : ".") + '</p>';
     const bytes = (n) => isNum(n) ? `${(n / (1024 ** 3)).toFixed(2)} GiB` : DASH;
     const rows = [
+      ["Server", esc(p.model || "not watched by this dashboard"), "The Gufo server these cache diagnostics describe. With several running, the observer's auto mode reads the most recently started one."],
+      ["RAM cache in use", bytes(p.ram_last_retained_bytes), "RAM cache size at Gufo's latest logged cache change, not a live reading. A dash means no change in the retained log window."],
       ["RAM cache budget", bytes(p.ram_capacity_bytes), "Configured RAM snapshot byte budget, not current usage or total server memory. Without --cache-ram-bytes it equals the automatic budget; Gufo 0.7.0 lets an explicit --cache-ram-bytes exceed the automatic budget."],
       ["Automatic RAM budget", bytes(p.ram_automatic_bytes), "The RAM budget Gufo sizes on its own: half of free RAM, at most 32 GiB. An explicit --cache-ram-bytes may exceed it, up to the maximum budget. Unavailable on state files from older observers."],
       ["Maximum RAM budget", bytes(p.ram_max_bytes), "The largest explicit --cache-ram-bytes Gufo 0.7.0 accepts: free RAM minus 4 GiB. Unavailable on state files from older observers."],
@@ -1250,11 +1448,11 @@
       ["Backing pinned long-term", bytes(p.backing_pinned_bytes), "The committed share pinned for the cache's lifetime rather than reclaimable under pressure. Reported by component-cache-v1 servers (Gufo 0.13+)."],
       ["RAM checkpoint limit", fInt(p.snapshot_entry_limit), "Maximum retained RAM checkpoint records. Gufo 0.5 allows 128 independently of execution sessions. One conversation can use several records; the byte budget can fill first."],
       ["Retained RAM checkpoints", "Unavailable", "Gufo does not report the current number of retained RAM checkpoints. The checkpoint limit is capacity, not occupancy."],
-      ["Observed RAM entry evictions", fInt(p.ram_entry_evictions), "Checkpoint removals reported because the RAM entry limit was reached, counted within retained logs. RAM byte-budget removals are not logged and are excluded."],
+      ["Observed RAM evictions", fInt(p.ram_entry_evictions), "Checkpoints removed because the RAM cache reached its entry or byte limit, counted within retained logs. Servers before Gufo 0.13 do not log byte-limit removals."],
       ["RAM captures skipped", fInt(p.ram_skipped), "RAM snapshot captures reported as skipped within retained logs, for example because an entry or byte limit prevented capture. This is not a request failure count."],
       ["Disk cache budget", bytes(p.disk_capacity_bytes), "Maximum retained disk-cache bytes when disk caching is configured. This is a budget, not current disk usage. Missing diagnostics remain unavailable."],
       ["Retained disk checkpoints", "Unavailable", "Gufo does not report the current number of stored disk checkpoints. Eviction logs cannot reconstruct that count."],
-      ["Observed disk LRU evictions", fInt(p.disk_lru_evictions), "Disk checkpoints removed to stay within the disk budget, oldest accessed first (least recently used). Counts cover retained logs; other removal reasons are excluded."],
+      ["Observed disk evictions", fInt(p.disk_lru_evictions), "Disk checkpoints removed to make room for newer ones, to fit the metadata allowance, or for age. Counts cover retained logs."],
       ["Disk captures skipped", fInt(p.disk_skipped), "Allowlisted disk-cache skip events counted within retained logs. The observer currently excludes Gufo 0.5 min_step skips, which avoid saving checkpoints that barely advance a stored prefix."],
       ["Gufo version", esc(p.gufo_version || "unknown"), "Runtime image version read by the host cache observer. A version alone does not prove a metric is available."],
       ["Log level", esc(p.log_level || "unknown"), "Gufo log verbosity. Info or debug exposes startup capacities and disk LRU events; warn or error hides some diagnostics."],
@@ -1268,10 +1466,22 @@
     return heading + '<h3 class="insight-subhead">EXECUTION</h3>'
       + kvRows([["Execution sessions", fInt(p.sessions), "Preallocated execution sessions configured by --sessions. This limits execution capacity; it does not set the number of remembered conversations or retained checkpoints."]])
       + '<h3 class="insight-subhead">CONVERSATION CACHE</h3>' + kvRows(rows)
-      + '<p class="note">Execution sessions and cache retention have separate limits. One conversation can retain multiple checkpoints. Budgets and checkpoint limits show capacity; retained checkpoint counts are unavailable. Eviction counts cover retained logs: RAM entry-limit removals and disk LRU removals only. RAM byte-limit removals are not reported. Missing values are unavailable.</p>'
+      + '<p class="note">Execution sessions and cache retention have separate limits. One conversation can retain multiple checkpoints. Budgets and checkpoint limits show capacity; retained checkpoint counts are unavailable. Eviction counts cover retained logs, not all time. Missing values are unavailable.</p>'
       + (p.log_level === "warn" || p.log_level === "error" ? '<p class="note warn">Restricted log level hides capacity startup lines and disk LRU events. Use info or debug for coverage.</p>' : '')
       + (events.length ? '<h3 class="insight-subhead">RECENT CACHE PRESSURE EVENTS</h3>' + kvRows(events) : '');
   }
+
+  const compareRows = (cacheHelp) => [
+    ["Requests", (b) => fInt(b.requests), "Recorded requests in the selected range."],
+    ["Error rate", (b) => fPct(b.error_rate), "Share of requests with an HTTP error or error code."],
+    ["Weighted decode tok/s", (b) => fTps(b.decode_tps_weighted), statHelp("Weighted decode tok/s")],
+    ["Decode tok/s p50", (b) => fTps(b.decode_tps_p50), "Median of per-request decode rates."],
+    ["Weighted prefill tok/s", (b) => fTps(b.prefill_tps_weighted), "1000 × summed prefilled tokens / summed prefill milliseconds."],
+    ["TTFT p50", (b) => fMs(b.ttft_p50_ms), statHelp("TTFT")],
+    ["Draft acceptance", (b) => fPct(b.draft_acceptance), "Σ accepted / Σ drafted tokens."],
+    ["Cache hit rate", (b) => fPct(b.cache_hit_rate), cacheHelp],
+    ["Avg generated tokens", (b) => fTps(b.generated_avg), "Generated tokens per request, including reasoning."],
+  ];
 
   function projectionView() {
     if (!projection) return "";
@@ -1280,23 +1490,26 @@
     if (!list.length) {
       return `<p class="note">No projected requests in this range.${port ? ` Send chat completions to <code>${esc(`${location.protocol}//${location.hostname}:${port}/v1`)}</code> to compare.` : " Set PROJECTION_PORT to open a projection port."}</p>`;
     }
-    const rows = [
-      ["Requests", (b) => fInt(b.requests), "Recorded requests in the selected range."],
-      ["Error rate", (b) => fPct(b.error_rate), "Share of requests with an HTTP error or error code."],
-      ["Weighted decode tok/s", (b) => fTps(b.decode_tps_weighted), statHelp("Weighted decode tok/s")],
-      ["Decode tok/s p50", (b) => fTps(b.decode_tps_p50), "Median of per-request decode rates."],
-      ["Weighted prefill tok/s", (b) => fTps(b.prefill_tps_weighted), "1000 × summed prefilled tokens / summed prefill milliseconds."],
-      ["TTFT p50", (b) => fMs(b.ttft_p50_ms), statHelp("TTFT")],
-      ["Draft acceptance", (b) => fPct(b.draft_acceptance), "Σ accepted / Σ drafted tokens."],
-      ["Cache hit rate", (b) => fPct(b.cache_hit_rate), "Hits / requests with cache data. Gufo keeps projected and plain prompt caches apart, so a prompt cached in one state misses in the other."],
-      ["Avg generated tokens", (b) => fTps(b.generated_avg), "Generated tokens per request, including reasoning."],
-    ];
+    const rows = compareRows("Hits / requests with cache data. Gufo keeps projected and plain prompt caches apart, so a prompt cached in one state misses in the other.");
     const cell = (b, f) => (b ? f(b) : DASH);
     return list.map((m) => modelHead(m.model, list.length > 1)
       + `<table class="bands compare"><thead><tr><th scope="col"></th><th scope="col">plain</th><th scope="col" class="proj">projected</th></tr></thead><tbody>`
       + rows.map(([k, f, help]) => `<tr title="${esc(help + " A dash means unavailable, not zero.")}"><td>${esc(k)}</td><td>${cell(m.plain, f)}</td><td class="proj">${cell(m.projected, f)}</td></tr>`).join("")
       + `</tbody></table>`).join("")
-      + `<p class="note">Projected = the forwarded body set "projection": true (the projection port adds it); plain = unset or false. Both ports record into these stats; the cards and charts above combine them.${state.range === "all" ? " All time covers retained rows only." : ""}</p>`;
+      + `<p class="note">Projected = the forwarded body set "projection": true (the projection port adds it); plain = unset or false. Both ports record into these stats; the cards and charts above combine them. Requests with a text adapter are left out here; see LoRA.${state.range === "all" ? " All time covers retained rows only." : ""}</p>`;
+  }
+  function loraView() {
+    if (!loraStats) return "";
+    const list = loraStats.per_model;
+    if (!list.length) return `<p class="note">No requests ran with a text adapter in this range. Send <code>"lora": [{"id": 0, "scale": 1}]</code>, name a model alias, or set default scales in Live operations.</p>`;
+    const rows = compareRows("Hits / requests with cache data. Gufo keeps a separate prompt cache per adapter selection, so a prompt cached under one misses under another.");
+    const name = (v) => [v.lora.length ? loraText(v.lora) : v.projected ? "" : "plain", v.projected ? "projected" : ""].filter(Boolean).join(" + ");
+    const cls = (v) => v.lora.length ? ` class="lora"` : v.projected ? ` class="proj"` : "";
+    return list.map((m) => modelHead(m.model, list.length > 1)
+      + `<div class="comparison-scroll"><table class="bands compare"><thead><tr><th scope="col"></th>${m.variants.map((v) => `<th scope="col"${cls(v)}>${esc(name(v))}</th>`).join("")}</tr></thead><tbody>`
+      + rows.map(([k, f, help]) => `<tr title="${esc(help + " A dash means unavailable, not zero.")}"><td>${esc(k)}</td>${m.variants.map((v) => `<td${cls(v)}>${f(v)}</td>`).join("")}</tr>`).join("")
+      + `</tbody></table></div>${m.omitted ? `<p class="note">${fInt(m.omitted)} less-used selections not shown.</p>` : ""}`).join("")
+      + `<p class="note">Plain = no adapter and no projection; it includes requests with no recorded selection. Gufo runs different selections in separate decode passes, so overlapping requests slow each other.${state.range === "all" ? " All time covers retained rows only." : ""}</p>`;
   }
   function renderInsights() {
     const body = $("insight-body");
@@ -1313,6 +1526,8 @@
       ])).join("") + `<p class="note">Acceptance = Σ accepted / Σ drafted, per model.</p>`;
     } else if (state.insight === "projection") {
       body.innerHTML = projectionView();
+    } else if (state.insight === "lora") {
+      body.innerHTML = loraView();
     } else if (state.insight === "cache") {
       if (!cache) { body.innerHTML = ""; return; }
       const list = cache.per_model;
@@ -1386,6 +1601,7 @@
   const EVENT_TEXT = {
     gufo_up: ["up", "ev-up", () => "Gufo ready"],
     gufo_down: ["down", "ev-down", (e) => "Gufo unreachable / not ready" + (e.detail ? ` (${e.detail})` : "")],
+    device_lost: ["gpu lost", "ev-down", (e) => "GPU context lost; Gufo has to restart" + (LOSS_TEXT[e.detail] ? ` (${LOSS_TEXT[e.detail]})` : "")],
     model_changed: ["model", "ev-info", (e) => `Model changed to ${e.model}` + (e.detail ? ` (was ${e.detail})` : "")],
     counter_reset: ["reset", "ev-warn", () => "Gufo counters reset (restart)"],
     stats_cleared: ["cleared", "ev-warn", () => "Stats cleared"],
@@ -1400,6 +1616,7 @@
     if (it.is_streaming) badges.push(`<span class="badge" ${helpTitle("Streaming")}>STREAM</span>`);
     if (it.is_vision) badges.push(`<span class="badge" title="${esc(statHelp("Vision / images"))} ${esc(it.image_count)} image(s).">VISION</span>`);
     if (it.projection === 1) badges.push(`<span class="badge proj" ${helpTitle("Projection")}>PROJ</span>`);
+    if (it.lora?.length) badges.push(`<span class="badge lora" title="${esc(`${statHelp("LoRA")} ${loraText(it.lora)}`)}">LORA</span>`);
     // A hit can reuse only part of a prompt: show how much when both counts exist.
     const hitShare = isNum(it.cached_tokens) && isNum(it.prompt_tokens) && it.prompt_tokens > 0
       ? Math.round((100 * it.cached_tokens) / it.prompt_tokens) : null;
@@ -1430,7 +1647,7 @@
     if (f.error) html += `<p class="empty">Activity could not be refreshed. <button class="btn" id="retry-feed" type="button">Retry activity</button></p>`;
     else if (!f.items.length && f.done) {
       const filtered = state.filter !== "all" || !!state.model;
-      const filterLabel = { errors: "errors", vision: "vision requests", streaming: "streaming requests", all: "requests", content: "requests with content", partial: "incomplete captures", projection: "projected requests" }[state.filter];
+      const filterLabel = { errors: "errors", vision: "vision requests", streaming: "streaming requests", all: "requests", content: "requests with content", partial: "incomplete captures", projection: "projected requests", lora: "requests with a text adapter" }[state.filter];
       html += Object.keys(observability.activity).length ? `<p class="empty">No Activity entries match the chart selection and current filters.</p>` : filtered ? `<p class="empty">No ${filterLabel} match ${state.model ? "this model and filter" : "this filter"}.<br>Try another model or activity filter.</p>` : `<p class="empty">No activity yet.<br>Send requests to <code>${esc(proxyUrl)}</code> to start recording.</p>`;
     }
     else if (f.loading) html += `<div class="feed-more">loading…</div>`;
@@ -1687,7 +1904,7 @@
     const hitTxt = r.cache_hit === true ? `<span class="badge hit">HIT</span>` : r.cache_hit === false ? `<span class="badge miss">MISS</span>` : DASH;
     $("detail-body").innerHTML = `
       <div class="status-line"><span class="mono" title="API endpoint used by this request.">${esc(r.endpoint)}</span><span ${helpTitle("HTTP status")}>HTTP ${fInt(r.http_status)}</span>
-        ${r.is_streaming ? `<span class="badge" ${helpTitle("Streaming")}>STREAM</span>` : ""}${r.is_vision ? `<span class="badge" ${helpTitle("Vision / images")}>VISION ×${esc(r.image_count)}</span>` : ""}${r.projection === true ? `<span class="badge proj" ${helpTitle("Projection")}>PROJ</span>` : ""}
+        ${r.is_streaming ? `<span class="badge" ${helpTitle("Streaming")}>STREAM</span>` : ""}${r.is_vision ? `<span class="badge" ${helpTitle("Vision / images")}>VISION ×${esc(r.image_count)}</span>` : ""}${r.projection === true ? `<span class="badge proj" ${helpTitle("Projection")}>PROJ</span>` : ""}${r.lora?.length ? `<span class="badge lora" ${helpTitle("LoRA")}>LORA</span>` : ""}
         <span class="muted" title="Time when the proxy received this request.">${fDateTime(r.started_at_ms)}</span></div>
       ${flags.length ? `<p class="request-outlier" title="Flagged beyond three interquartile ranges within the sampled model cohort (at least 20 measurements). TTFT is grouped by measurement source.">Outlier in displayed requests · ${esc(flags.join(" · "))}</p>` : ""}
       ${timelineHtml(r)}
@@ -1698,7 +1915,8 @@
           ["HTTP status", fInt(r.http_status)], ["Error code", esc(r.error_code || DASH)],
           ["Finish reason", esc(r.finish_reason || DASH)], ["Streaming", r.is_streaming ? "Yes" : "No"],
           ["Vision / images", r.is_vision ? `Yes / ${fInt(r.image_count)}` : "No"],
-          ...(typeof r.projection === "boolean" ? [["Projection", r.projection ? "On" : "Off"]] : []), ["TTFT source", esc(r.ttft_source || DASH)]])}
+          ...(typeof r.projection === "boolean" ? [["Projection", r.projection_native ? "Off · native in weights" : r.projection ? "On" : "Off"]] : []),
+          ...(r.lora ? [["LoRA", esc(`${loraText(r.lora)} · ${LORA_SOURCE[r.lora_source] || "unknown source"}`)]] : []), ["TTFT source", esc(r.ttft_source || DASH)]])}
         ${section("Tokens", [
           ["Prompt", fInt(r.prompt_tokens)], ["Cached", fInt(r.cached_tokens)], ["Prefilled", fInt(r.prefill_tokens)],
           ["Generated", fInt(r.completion_tokens)], ["Reasoning", fInt(r.reasoning_tokens)],
@@ -1799,10 +2017,46 @@
     $("model-hint").hidden = !!state.model;
     renderFreshness();
   }
+  function renderRerank(target, rows, live) {
+    const root = $(target);
+    const expanded = new Set([...root.querySelectorAll("details[open]")].map((detail) => detail.dataset.rerankModel));
+    if (!rows?.length) {
+      root.innerHTML = `<p class="note">${live ? "Rerank metrics unavailable." : "No observed rerank intervals in this range."}</p>`;
+      return;
+    }
+    const reading = (label, value, help, bad = false) => `<div${bad ? ' class="rerank-failed"' : ""} title="${esc(help)}"><span>${esc(label)}</span><strong>${value}</strong></div>`;
+    root.innerHTML = rows.map((r) => {
+      const bins = Object.entries(r.buckets || {}).sort((a, b) => (a[0] === "+Inf" ? Infinity : Number(a[0])) - (b[0] === "+Inf" ? Infinity : Number(b[0])));
+      let previous = 0, previousBound = 0;
+      const histogram = bins.map(([bound, cumulative]) => {
+        const count = Math.max(0, cumulative - previous);
+        previous = cumulative;
+        const label = Number.isFinite(Number(bound))
+          ? `${previousBound ? "> " + fMs(previousBound * 1000) + " – " : ""}≤ ${fMs(Number(bound) * 1000)}`
+          : `> ${fMs(previousBound * 1000)}`;
+        previousBound = Number(bound);
+        return `<tr><th scope="row">${esc(label)}</th><td>${fInt(count)}</td></tr>`;
+      }).join("");
+      const outcomes = [["Successful", r.ok], ["Errors", r.error], ["Cancelled", r.cancelled], ["Invalid", r.invalid], ["Device lost", r.device_lost]];
+      return `<div class="rerank-model mono">${esc(r.model)}</div><div class="live-readings">`
+        + (live ? reading("In flight", fInt(r.in_flight), "Admitted rerank calls currently running or waiting for the model.") : "")
+        + reading("Requests", fInt(r.requests), "Completed rerank service calls, including failed, cancelled and invalid calls. Malformed HTTP requests rejected before the service are excluded.")
+        + reading("Documents received", fInt(r.documents), "Documents admitted by the service, including calls that later fail.")
+        + reading("Input tokens", fInt(r.input_tokens), "Tokens evaluated by successful calls, including the pair template, after truncation.")
+        + reading("Mean duration", fMs(r.mean_ms), `Service wall time, including waiting for the model. ${r.seconds_count || 0} measured calls; not an HTTP or per-document latency.`)
+        + reading("Failed", fInt(r.failed), "Errors plus device-loss outcomes. Invalid and cancelled calls are listed separately.", r.failed > 0)
+        + (!live ? reading("Measured calls", fInt(r.seconds_count), "Number of observations in the latency histogram.") : "")
+        + `</div><details class="rerank-outcomes" data-rerank-model="${esc(r.model)}"${expanded.has(r.model) ? " open" : ""}><summary>Outcomes &amp; latency distribution</summary><div class="rerank-outcome-list">`
+        + outcomes.map(([label, value]) => `<span>${esc(label)} <strong>${fInt(value)}</strong></span>`).join("")
+        + `</div>${histogram ? `<table class="rerank-histogram"><thead><tr><th scope="col">Duration bucket</th><th scope="col">Calls</th></tr></thead><tbody>${histogram}</tbody></table>` : ""}</details>`;
+    }).join("");
+  }
+
   async function refreshStatus() {
     try {
       state.status = await api("/api/status");
       renderStatus(state.status);
+      renderRerank("rerank-live", state.status.rerankers, true);
       const capture = state.status.content_capture;
       $("capture-status").className = capture?.enabled ? "capture-on" : "muted";
       $("capture-status").textContent = capture?.enabled ? `● CONTENT CAPTURE ON · ${capture.retention_days}d` : "Text capture off";
@@ -1813,6 +2067,10 @@
       $("status-text").title = "";
     }
   }
+  async function refreshSessions() {
+    if (state.view !== "live") return;
+    try { renderSessions((await api("/api/sessions")).engines); } catch { renderSessions([]); }
+  }
   async function refreshData() {
     const generation = ++state.dataGeneration;
     const q = qs();
@@ -1820,12 +2078,14 @@
     const dailyView = state.range === "24h" && !window;
     $("chart-interval-control").hidden = !dailyView;
     $("chart-interval-caption").hidden = dailyView;
-    const [s, ts, sp, ca, pr] = await Promise.allSettled([
+    const [s, ts, sp, ca, pr, lo, rr] = await Promise.allSettled([
       api("/api/summary?" + q),
       api("/api/timeseries?" + qs({ bucket: dailyView ? state.chartInterval : "auto", ...window })),
       api("/api/speculative?" + q),
       api("/api/cache?" + q),
       api("/api/projection?" + q),
+      api("/api/lora?" + q),
+      api("/api/rerank?" + qs({ ...window })),
     ]);
     if (generation !== state.dataGeneration || q !== qs()) return;
     if (s.status === "fulfilled") { state.summary = s.value; renderCards(s.value); }
@@ -1833,11 +2093,14 @@
     if (sp.status === "fulfilled") spec = sp.value;
     if (ca.status === "fulfilled") cache = ca.value;
     if (pr.status === "fulfilled") projection = pr.value;
-    const complete = [s, ts, sp, ca, pr].every((result) => result.status === "fulfilled");
+    if (lo.status === "fulfilled") loraStats = lo.value;
+    if (rr.status === "fulfilled") renderRerank("rerank-history", rr.value.per_model, false);
+    const complete = [s, ts, sp, ca, pr, lo, rr].every((result) => result.status === "fulfilled");
     if (complete) state.lastUpdated = Date.now();
     state.updatingSelection = false;
     document.querySelector("main").classList.toggle("data-stale", !complete);
     document.querySelector("main").setAttribute("aria-busy", String(!complete));
+    syncLoraVisibility();
     renderInsights();
     renderFreshness();
   }
@@ -1857,11 +2120,13 @@
   (async () => {
     try { await refreshModels(); } catch { state.model = ""; }
     await refreshStatus();
+    await refreshSessions();
     await refreshHost();
     await refreshContext();
     await refreshData();
     resetFeed();
     every(STATUS_MS, refreshStatus);
+    every(STATUS_MS, refreshSessions);
     every(STATUS_MS, refreshHost);
     every(STATUS_MS, refreshContext);
     every(DATA_MS, async () => {

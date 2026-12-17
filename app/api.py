@@ -11,7 +11,7 @@ import httpx
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 
-from . import stats
+from . import lora, rerank, stats
 from .cache_pressure import read_cache_pressure
 from .db import connect, now_ms
 from .poller import compute_unattributed
@@ -157,6 +157,9 @@ async def load_model_config(request: Request, payload: ClearBody) -> dict[str, A
     return result if isinstance(result, dict) else {"config": name}
 
 
+DEVICE_LOSS_WINDOW_MS = 7 * 86_400_000
+
+
 @router.get("/status")
 def status(request: Request, response: Response) -> dict[str, Any]:
     response.headers["Cache-Control"] = "no-store"
@@ -176,8 +179,14 @@ def status(request: Request, response: Response) -> dict[str, Any]:
                 poller.baseline.window_end,
                 prompt_excludes_cached=poller.baseline.prompt_excludes_cached,
             )
+    with _read(request) as conn:
+        losses = stats.device_losses(conn, now - DEVICE_LOSS_WINDOW_MS)
     writer = ctx.writer
     pressure = read_cache_pressure(ctx.settings.gufo_cache_state_path, now)
+    if pressure.pop("device_losses", None) is not None:
+        # Which server these diagnostics describe; null when it is not watched.
+        engine = poller.engine_on(pressure["ports"])
+        pressure["model"] = engine.model if engine else None
     return {
         "version": dashboard_version(),
         # Gufo publishes no version over HTTP; the observer's state file is
@@ -185,6 +194,7 @@ def status(request: Request, response: Response) -> dict[str, Any]:
         "gufo_version": pressure.get("gufo_version"),
         **poller.status(),
         "cache_pressure": pressure,
+        "device_losses": losses,
         "capabilities": {
             "live_requests": poller.requests_processing is not None
             and poller.requests_deferred is not None,
@@ -235,6 +245,9 @@ def status(request: Request, response: Response) -> dict[str, Any]:
             "dashboard_port": ctx.settings.dashboard_port,
             "projection_port": ctx.settings.projection_port,
         },
+        "lora_aliases": [
+            {"id": a.id, "model": a.model, "lora": a.entries()} for a in ctx.settings.lora_aliases
+        ],
         "retention_days": ctx.settings.retention_days,
         "poll_interval_seconds": ctx.settings.poll_interval_seconds,
         "now_ms": now,
@@ -319,7 +332,7 @@ def activity(
     request_id: int | None = Query(None, ge=1, le=2**63 - 1),
     ttft_over_ms: float | None = Query(None, ge=0, allow_inf_nan=False),
     filter: str = Query(
-        "all", pattern="^(all|errors|vision|streaming|projection|cancelled|content|partial)$"
+        "all", pattern="^(all|errors|vision|streaming|projection|lora|cancelled|content|partial)$"
     ),
 ) -> dict[str, Any]:
     if before and after:
@@ -411,6 +424,48 @@ def projection(request: Request, range: str = RangeQ, model: str | None = ModelQ
         return stats.projection(conn, range, _model(model), now_ms())
 
 
+@router.get("/sessions")
+async def live_sessions(request: Request, response: Response) -> dict[str, Any]:
+    """What each Gufo session is doing now; null where a server cannot say."""
+    response.headers["Cache-Control"] = "no-store"
+    return {"engines": await _ctx(request).poller.live_sessions()}
+
+
+@router.get("/lora")
+def lora_stats(request: Request, range: str = RangeQ, model: str | None = ModelQ) -> dict[str, Any]:
+    with _read(request) as conn:
+        return stats.lora_variants(conn, range, _model(model), now_ms())
+
+
+@router.post("/lora-adapters")
+async def set_lora_defaults(request: Request, payload: ClearBody) -> dict[str, Any]:
+    """Replace a served model's default adapter scales (Gufo: POST /lora-adapters).
+
+    Takes every registered adapter's scale: Gufo sets the ones left out to
+    zero, which a partial list should not do unnoticed.
+    """
+    ctx = _ctx(request)
+    model = payload.get("model") if isinstance(payload, dict) else None
+    entries = lora.parse_entries(payload.get("adapters")) if isinstance(payload, dict) else None
+    if not isinstance(model, str) or entries is None:
+        raise HTTPException(422, "send a model and its adapters as [{id, scale}, ...]")
+    engine = ctx.poller.serving(model=model)
+    if engine is None or not engine.lora_adapters:
+        raise HTTPException(409, "that model is not serving with text adapters")
+    if {e["id"] for e in entries} != {a["id"] for a in engine.lora_adapters}:
+        raise HTTPException(409, "the registered adapters changed; reload and try again")
+    try:
+        response = await ctx.client.post(
+            engine.base_url + "/lora-adapters", json=entries, headers=engine.headers, timeout=10.0
+        )
+    except httpx.HTTPError:
+        raise HTTPException(503, "Gufo is unavailable") from None
+    if not response.is_success:
+        raise HTTPException(502, f"Gufo refused the new defaults (HTTP {response.status_code})")
+    await engine.refresh_lora()
+    return {"model": model, "lora_adapters": engine.lora_adapters}
+
+
 @router.get("/events")
 def events(request: Request, limit: int = Query(50, ge=1, le=500)) -> dict[str, Any]:
     with _read(request) as conn:
@@ -426,3 +481,20 @@ async def clear(request: Request, payload: ClearBody) -> dict[str, str]:
     await ctx.writer.clear()
     ctx.poller.reset_baseline()
     return {"status": "cleared"}
+
+
+@router.get("/rerank")
+def rerank_stats(
+    request: Request,
+    range: str = RangeQ,
+    start_ms: WindowTimestamp = None,
+    end_ms: WindowTimestamp = None,
+) -> dict[str, Any]:
+    now = now_ms()
+    window = _window(start_ms, end_ms)
+    duration = stats.RANGES_MS[range]
+    start, end = window if window else (now - duration if duration is not None else 0, now)
+    with _read(request) as conn:
+        result = rerank.summary(conn, start, end)
+    result["retention_days"] = _ctx(request).settings.retention_days
+    return result

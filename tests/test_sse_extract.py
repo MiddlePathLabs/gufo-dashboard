@@ -202,6 +202,43 @@ def test_chat_reasoning_tokens_null() -> None:
     )
 
 
+def test_chat_reasoning_tokens_from_completion_details() -> None:
+    # Shape Gufo returns for a thinking-mode Gemma 4 / Qwen chat completion.
+    body = {
+        "object": "chat.completion",
+        "model": MODEL,
+        "choices": [{"index": 0, "finish_reason": "stop", "message": {"content": "No."}}],
+        "usage": {
+            "prompt_tokens": 25,
+            "completion_tokens": 356,
+            "prompt_tokens_details": {"cached_tokens": 0},
+            "completion_tokens_details": {"reasoning_tokens": 324},
+        },
+    }
+    rec = _finalize(extract.extract_chat(body))
+    assert rec["reasoning_tokens"] == 324 and rec["completion_tokens"] == 356
+
+
+def test_chat_stream_reasoning_tokens_from_usage_chunk() -> None:
+    usage = {
+        "prompt_tokens": 25,
+        "completion_tokens": 40,
+        "completion_tokens_details": {"reasoning_tokens": 31},
+    }
+    body = (
+        b'data: {"object":"chat.completion.chunk","choices":[{"index":0,'
+        b'"delta":{"reasoning_content":"hm"}}]}\n\n'
+        b'data: {"object":"chat.completion.chunk","choices":[{"index":0,'
+        b'"delta":{},"finish_reason":"stop"}]}\n\n'
+        b'data: {"object":"chat.completion.chunk","choices":[],"usage":'
+        + json.dumps(usage).encode()
+        + b"}\n\ndata: [DONE]\n\n"
+    )
+    ins, _, _ = _inspect("chat", body, False)
+    rec = _finalize(ins.fields, streaming=True)
+    assert rec["reasoning_tokens"] == 31 and rec["finish_reason"] == "stop"
+
+
 def test_messages_full_prompt_restored_across_cache_eras() -> None:
     # Gufo 0.12+ excludes cache reads from input_tokens; 0.11 and earlier
     # included them. Timings settle the era on non-stream bodies.

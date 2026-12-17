@@ -19,9 +19,10 @@ from .extract import RECORD_COLUMNS
 
 log = logging.getLogger("gufo_dashboard.db")
 
-SCHEMA_VERSION = 3
-# Columns added after version 1 or 2, migrated in place by init_db.
-_ADDED_IN_V3 = {"request_stats": ("projection",)}
+SCHEMA_VERSION = 5
+# Nullable request_stats columns added after version 1, with the version that
+# introduced each; init_db adds them in place to older databases.
+_ADDED_COLUMNS = {"projection": 3, "lora": 5, "lora_source": 5}
 
 _INT_COLS = {
     "started_at_ms",
@@ -52,6 +53,8 @@ _INT_COLS = {
 _TEXT_COLS = {
     "endpoint",
     "model",
+    "lora",
+    "lora_source",
     "gufo_request_id",
     "error_code",
     "finish_reason",
@@ -141,6 +144,14 @@ CREATE TABLE IF NOT EXISTS metrics_snapshots (
   predicted_tokens_seconds REAL
 );
 CREATE INDEX IF NOT EXISTS ix_ms_ts ON metrics_snapshots (ts);
+CREATE TABLE IF NOT EXISTS rerank_intervals (
+  start_ms INTEGER NOT NULL,
+  end_ms INTEGER NOT NULL,
+  backend TEXT NOT NULL,
+  model TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_rerank_end ON rerank_intervals(end_ms);
 CREATE TABLE IF NOT EXISTS daily_rollup (
   day TEXT NOT NULL,
   model TEXT NOT NULL,
@@ -183,7 +194,7 @@ def init_db(path: str) -> None:
                     "dashboard release or a new DATABASE_PATH."
                 )
             versions = conn.execute("SELECT version FROM schema_version").fetchall()
-            if len(versions) != 1 or versions[0][0] not in (1, 2, SCHEMA_VERSION):
+            if len(versions) != 1 or versions[0][0] not in range(1, SCHEMA_VERSION + 1):
                 found = [row[0] for row in versions]
                 raise RuntimeError(
                     f"Unsupported database schema version {found}; this release supports "
@@ -199,6 +210,7 @@ def init_db(path: str) -> None:
                     "events",
                     "metrics_snapshots",
                     "daily_rollup",
+                    *(("rerank_intervals",) if version >= 4 else ()),
                     *(
                         ()
                         if version == 1 and "request_content" not in tables
@@ -206,8 +218,8 @@ def init_db(path: str) -> None:
                     ),
                 ):
                     required = {row[1] for row in expected.execute(f"PRAGMA table_info({table})")}
-                    if version < 3:
-                        required -= set(_ADDED_IN_V3.get(table, ()))
+                    if table == "request_stats":
+                        required -= {c for c, v in _ADDED_COLUMNS.items() if v > version}
                     actual = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
                     if missing := required - actual:
                         raise RuntimeError(
@@ -216,12 +228,13 @@ def init_db(path: str) -> None:
                             "compatible dashboard release or a new DATABASE_PATH."
                         )
         conn.executescript(_schema())
-        if version is not None and version < 3:
-            for table, columns in _ADDED_IN_V3.items():
-                actual = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-                for column in columns:
-                    if column not in actual:
-                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {_col_type(column)}")
+        if version is not None and version < SCHEMA_VERSION:
+            actual = {row[1] for row in conn.execute("PRAGMA table_info(request_stats)")}
+            for column in _ADDED_COLUMNS:
+                if column not in actual:
+                    conn.execute(
+                        f"ALTER TABLE request_stats ADD COLUMN {column} {_col_type(column)}"
+                    )
         if version is None:
             conn.execute("INSERT INTO schema_version (version) VALUES (?)", (SCHEMA_VERSION,))
         elif version < SCHEMA_VERSION:
@@ -353,11 +366,38 @@ def insert_event(
     )
 
 
+# One loss is seen several ways (readiness, failing requests, Gufo's log) within
+# the roughly ten seconds the process takes to exit.
+DEVICE_LOST_WINDOW_MS = 30_000
+
+
+def insert_device_lost(
+    conn: sqlite3.Connection, ts: int, model: str | None, detail: str | None, oldest: int
+) -> None:
+    """Record a GPU context loss once, however often and late it is reported."""
+    if ts < oldest:
+        return
+    if conn.execute(
+        "SELECT 1 FROM events WHERE kind = 'stats_cleared' AND ts >= ? LIMIT 1", (ts,)
+    ).fetchone():
+        return  # replayed from a log older than the last clear
+    known = conn.execute(
+        "SELECT id, detail FROM events WHERE kind = 'device_lost' AND model IS ? "
+        "AND ts BETWEEN ? AND ? LIMIT 1",
+        (model, ts - DEVICE_LOST_WINDOW_MS, ts + DEVICE_LOST_WINDOW_MS),
+    ).fetchone()
+    if known is None:
+        insert_event(conn, ts, "device_lost", model, detail)
+    elif known[1] is None and detail is not None:
+        conn.execute("UPDATE events SET detail = ? WHERE id = ?", (detail, known[0]))
+
+
 def prune(conn: sqlite3.Connection, retention_days: int, now_ms: int) -> int:
     cutoff = now_ms - retention_days * 86_400_000
     n = conn.execute("DELETE FROM request_stats WHERE completed_at_ms < ?", (cutoff,)).rowcount
     conn.execute("DELETE FROM metrics_snapshots WHERE ts < ?", (cutoff,))
     conn.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
+    conn.execute("DELETE FROM rerank_intervals WHERE end_ms < ?", (cutoff,))
     conn.execute(
         "DELETE FROM request_content WHERE request_id NOT IN (SELECT id FROM request_stats)"
     )
@@ -371,6 +411,7 @@ def clear_all(conn: sqlite3.Connection) -> None:
         "events",
         "metrics_snapshots",
         "daily_rollup",
+        "rerank_intervals",
     ):
         conn.execute(f"DELETE FROM {table}")
 
@@ -451,8 +492,14 @@ class StatsWriter:
     def submit_event(self, kind: str, model: str | None, detail: str | None) -> None:
         self._put(_Job("event", (now_ms(), kind, model, detail)))
 
+    def submit_device_lost(self, ts: int, model: str | None, detail: str | None) -> bool:
+        return self._put(_Job("device_lost", (ts, model, detail)))
+
     def submit_snapshot(self, row: tuple[Any, ...]) -> None:
         self._put(_Job("snapshot", row))
+
+    def submit_rerank(self, row: tuple[Any, ...]) -> bool:
+        return self._put(_Job("rerank", row))
 
     async def _call(self, kind: str, payload: Any = None) -> Any:
         fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
@@ -541,6 +588,14 @@ class StatsWriter:
             return None
         if job.kind == "event":
             insert_event(conn, *job.payload)
+            return None
+        if job.kind == "device_lost":
+            oldest = now_ms() - self.retention_days * 86_400_000
+            ts, model, detail = job.payload
+            insert_device_lost(conn, ts, model, detail, oldest)
+            return None
+        if job.kind == "rerank":
+            conn.execute("INSERT INTO rerank_intervals VALUES (?, ?, ?, ?, ?)", job.payload)
             return None
         if job.kind == "snapshot":
             conn.execute("INSERT INTO metrics_snapshots VALUES (?, ?, ?, ?, ?, ?)", job.payload)
